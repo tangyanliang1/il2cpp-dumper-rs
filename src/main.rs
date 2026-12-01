@@ -21,6 +21,7 @@ use il2cpp_dumper::il2cpp::metadata::{Metadata, MetadataVariant};
 use il2cpp_dumper::il2cpp::mhy::{self, MhyMetadata};
 use il2cpp_dumper::il2cpp::mhy_decode::MhyDecoder;
 use il2cpp_dumper::il2cpp::mhy_profile::MhyProfile;
+use il2cpp_dumper::il2cpp::mhy_relocs;
 use il2cpp_dumper::il2cpp::mhy_runtime;
 use il2cpp_dumper::utils::sha256_hex;
 use std::io::{BufWriter, Write};
@@ -138,13 +139,15 @@ struct Cli {
     #[arg(long = "mhy-profile", value_name = "FILE", help_heading = "Container")]
     mhy_profile: Option<String>,
     /// MHY output level: `report` (P0), `methods` (P1), `full` (P1 + P2 method
-    /// map from a runtime snapshot).
+    /// map; the table is read from the binary's relocation-backed
+    /// `methodPointers[]`).
     #[arg(long = "mhy-output-level", value_name = "LEVEL", help_heading = "Output")]
     mhy_output_level: Option<String>,
-    /// Runtime snapshot of the flat `methodPointers[]`: 715,976 little-endian
-    /// `u64` values, global method index → link-time code VA (bias already
-    /// subtracted). Required for `--mhy-output-level full`, because this
-    /// build's on-disk `.so` does not carry the table.
+    /// Optional runtime snapshot of the flat `methodPointers[]`: 715,976
+    /// little-endian `u64` values, global method index → link-time code VA
+    /// (bias already subtracted). Not needed when the profile declares
+    /// `runtime.method_pointers_va`; when given alongside it, both sources must
+    /// agree or the run fails.
     #[arg(
         long = "mhy-method-pointers",
         value_name = "FILE",
@@ -452,35 +455,125 @@ fn run_mhy_stage(
     let mut method_pointers: Option<mhy_runtime::MethodPointers> = None;
     let mut elfs: Option<mhy_runtime::ElfSegmentMap> = None;
     if level == "full" {
-        let path = method_pointers_path.expect("full level requires a snapshot path");
-        let sp = spinner("Loading method-pointer snapshot...");
         let map = mhy_runtime::ElfSegmentMap::from_elf64(binary_bytes)?;
         let expected_count = meta
             .count("method_defs")
             .ok_or_else(|| {
                 il2cpp_dumper::error::Error::InvalidMetadata(
-                    "MHY profile declares no method_defs count; cannot size the snapshot".into(),
+                    "MHY profile declares no method_defs count; cannot size methodPointers[]".into(),
                 )
             })?;
-        let expected_sha = meta
+        let table_va = meta
             .profile
             .runtime
             .as_ref()
-            .and_then(|r| r.method_pointers_snapshot_sha256.clone());
-        let mp = mhy_runtime::MethodPointers::load(path, expected_count, expected_sha.as_deref(), &map)?;
-        sp.finish_and_clear();
-        print_success(&format!(
-            "Method pointers: {} entries, {} non-zero ({:.2}%), {} executable, {} unique",
-            mp.stats.total,
-            mp.stats.nonzero,
-            mp.stats.executable_ratio * 100.0,
-            mp.stats.executable,
-            mp.stats.unique
-        ));
-        for warning in &meta.warnings {
-            let _ = warning;
+            .and_then(|r| r.method_pointers_va);
+
+        // Source 1: read the array out of the binary (relocation-backed).
+        let static_mp = match table_va {
+            Some(va) => {
+                let sp = spinner("Reading methodPointers[] from the binary...");
+                let Some(relocs) = mhy_relocs::RelocationMap::from_elf64(binary_bytes, &map)? else {
+                    return Err(il2cpp_dumper::error::Error::InvalidMetadata(
+                        "The profile points at methodPointers[] in the binary, but the image has \
+                         no dynamic relocation table; the slots are zero and cannot be read"
+                            .into(),
+                    ));
+                };
+                // The per-slot checks (count / alignment / executable range)
+                // are shift-invariant, so pin the base structurally first.
+                if let Some(code_reg) = meta
+                    .profile
+                    .runtime
+                    .as_ref()
+                    .and_then(|r| r.code_registration_va)
+                {
+                    relocs.verify_code_registration(code_reg, va, expected_count)?;
+                }
+                let mp = mhy_runtime::MethodPointers::load_static(
+                    binary_bytes,
+                    &map,
+                    va,
+                    expected_count,
+                    &relocs,
+                )?;
+                sp.finish_and_clear();
+                print_success(&format!(
+                    "Method pointers (static): {} entries, {} non-zero ({:.2}%), {} executable, \
+                     {} unique ({} from relocations, {} from file bytes; {} RELATIVE relocations)",
+                    mp.stats.total,
+                    mp.stats.nonzero,
+                    mp.stats.executable_ratio * 100.0,
+                    mp.stats.executable,
+                    mp.stats.unique,
+                    mp.stats.from_relocation,
+                    mp.stats.from_file,
+                    relocs.len()
+                ));
+                Some(mp)
+            }
+            None => None,
+        };
+
+        // Source 2: an explicit runtime snapshot, kept for builds without
+        // relocations and as a cross-check when both are available.
+        let snapshot_mp = match method_pointers_path {
+            Some(path) => {
+                let sp = spinner("Loading method-pointer snapshot...");
+                let expected_sha = meta
+                    .profile
+                    .runtime
+                    .as_ref()
+                    .and_then(|r| r.method_pointers_snapshot_sha256.clone());
+                let mp = mhy_runtime::MethodPointers::load(
+                    path,
+                    expected_count,
+                    expected_sha.as_deref(),
+                    &map,
+                )?;
+                sp.finish_and_clear();
+                Some(mp)
+            }
+            None => None,
+        };
+
+        if let (Some(st), Some(sn)) = (&static_mp, &snapshot_mp) {
+            let diffs = st
+                .entries
+                .iter()
+                .zip(&sn.entries)
+                .filter(|(a, b)| a != b)
+                .count();
+            if diffs != 0 {
+                return Err(il2cpp_dumper::error::Error::InvalidFormat(format!(
+                    "Static methodPointers[] read and the supplied snapshot disagree on {diffs} of \
+                     {} entries; refusing to emit a map with two sources claiming different values",
+                    st.entries.len()
+                )));
+            }
+            print_success(&format!(
+                "Snapshot cross-check: all {} entries match the binary's relocation-derived table",
+                st.entries.len()
+            ));
         }
-        method_pointers = Some(mp);
+
+        let mp = match (static_mp, snapshot_mp) {
+            (Some(mp), _) => Some(mp),
+            (None, Some(mp)) => {
+                print_success(&format!(
+                    "Method pointers (snapshot): {} entries, {} non-zero ({:.2}%), {} executable, \
+                     {} unique",
+                    mp.stats.total,
+                    mp.stats.nonzero,
+                    mp.stats.executable_ratio * 100.0,
+                    mp.stats.executable,
+                    mp.stats.unique
+                ));
+                Some(mp)
+            }
+            (None, None) => None,
+        };
+        method_pointers = mp;
         elfs = Some(map);
     }
 
@@ -765,6 +858,11 @@ fn run_mhy_methods(
     if let (Some(mp), Some(elf_map)) = (method_pointers, elfs) {
         let sp = spinner("Writing method map...");
         let map_path = dir.join("method-map.csv");
+        let entry_kind = if mp.stats.source == Some("static") {
+            "mhy_flat_method_pointers_static"
+        } else {
+            "mhy_flat_method_pointers_snapshot"
+        };
         let mut rows = 0u64;
         let mut without_offset = 0u64;
         {
@@ -805,7 +903,7 @@ fn run_mhy_methods(
                     csv_field(&method_name),
                     va,
                     file_offset,
-                    "mhy_flat_method_pointers_snapshot",
+                    entry_kind,
                     "0.99",
                 )?;
                 rows += 1;
@@ -819,8 +917,9 @@ fn run_mhy_methods(
             without_offset
         ));
         print_warn(
-            "entry_va is a link-time code address from a runtime snapshot, not proof of a safe \
-             call: cold MethodInfo/invoker/klass are still unassembled (safe_invocation=false).",
+            "entry_va is a link-time code address read from the binary's relocation-backed \
+             methodPointers[] (or from a runtime snapshot), not proof of a safe call: cold \
+             MethodInfo/invoker/klass are still unassembled (safe_invocation=false).",
         );
     }
     Ok(())
@@ -2403,17 +2502,31 @@ fn run() -> Result<()> {
             return Err(il2cpp_dumper::error::Error::Other(format!(
                 "--mhy-output-level {level} is not implemented: use 'report' (P0 fingerprint + \
                  section table), 'methods' (P1 type/method/field names + field layout), or 'full' \
-                 (methods + P2 method-map.csv from --mhy-method-pointers). dump.cs / DummyDll are \
-                 not produced at any level yet."
+                 (methods + P2 method-map.csv; the table is read from the binary, with \
+                 --mhy-method-pointers as an optional cross-check). dump.cs / DummyDll are not \
+                 produced at any level yet."
             )));
         }
-        if level == "full" && cli.mhy_method_pointers.is_none() {
-            return Err(il2cpp_dumper::error::Error::InvalidMetadata(
-                "--mhy-output-level full needs --mhy-method-pointers FILE: the flat \
-                 methodPointers[] table is not present in this on-disk .so (design doc §2.2), so \
-                 a runtime snapshot (u64 per global method id, link-time VAs) is required."
-                    .into(),
-            ));
+        // `full` needs the flat methodPointers[] table. It is read from the
+        // binary itself (the array sits in .data.rel.ro and its values come
+        // from dynamic relocations); a snapshot is only an alternative for
+        // builds that carry no relocation table, or a cross-check.
+        if level == "full" {
+            let has_static = il2cpp_dumper::il2cpp::mhy_profile::MhyProfile::load(
+                std::path::Path::new(profile_path),
+            )
+            .ok()
+            .and_then(|p| p.runtime)
+            .and_then(|r| r.method_pointers_va)
+            .is_some();
+            if !has_static && cli.mhy_method_pointers.is_none() {
+                return Err(il2cpp_dumper::error::Error::InvalidMetadata(
+                    "--mhy-output-level full needs either a profile whose runtime.method_pointers_va \
+                     is set (static read from the binary) or --mhy-method-pointers FILE (a runtime \
+                     u64 snapshot). Neither is available for this sample."
+                        .into(),
+                ));
+            }
         }
         run_mhy_stage(
             &output_dir,

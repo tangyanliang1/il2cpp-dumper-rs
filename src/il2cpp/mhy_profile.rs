@@ -76,9 +76,12 @@ pub struct MhyFingerprint {
 pub struct MhyRuntime {
     /// Number of entries in the flat table (= `sections.method_defs.count`).
     pub method_pointers_count: Option<u64>,
-    /// Link-time VA of the table inside the binary, when it is known to be on
-    /// disk. `None` for the current build.
+    /// Link-time VA of the flat table inside the binary. When set, P2 reads the
+    /// array from the image instead of requiring a device snapshot.
     pub method_pointers_va: Option<u64>,
+    /// Link-time VA of `Il2CppCodeRegistration`. Used as a structural anchor:
+    /// `+0x18` must point at the table and `+0x60` at its end.
+    pub code_registration_va: Option<u64>,
     /// SHA-256 of the `u64` snapshot file (715,976 × 8 bytes), if one is used.
     pub method_pointers_snapshot_sha256: Option<String>,
     /// How the snapshot values are to be read: `link_time_va` (this build) or

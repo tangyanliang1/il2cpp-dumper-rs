@@ -1,17 +1,21 @@
 //! MHY runtime tables (P2).
 //!
-//! The on-disk `libyuanshen.so` of this build does **not** contain the flat
-//! `methodPointers[]` array: the declared PE-sample address maps into a
-//! zero-filled region, and a full-file scan finds no contiguous run of code
-//! pointers long enough to be the table (see the design doc §2.2). What *does*
-//! exist is a runtime snapshot taken from a live process: 715,976 `u64` values,
-//! global method index → link-time code VA, bias already subtracted.
+//! The flat `methodPointers[]` array lives in `.data.rel.ro` and its on-disk
+//! bytes are **all zero**: the values are supplied by the dynamic relocation
+//! table (`R_AARCH64_RELATIVE` addends), which `readelf -r` hides because
+//! Android stores it APS2-compressed. Decoding that table
+//! ([`crate::il2cpp::mhy_relocs`]) reconstructs the whole array with no device
+//! involved, so P2 has two interchangeable sources:
 //!
-//! So P2 works as: profile declares the expected count / SHA-256 of the
-//! snapshot, the CLI supplies the snapshot file, and this module validates it
-//! against the real ELF (executable PT_LOAD, 4-byte alignment) before anything
-//! is reported. A snapshot that does not look like link-time code addresses is
-//! rejected rather than silently rewritten.
+//! * **static** (`--mhy-output-level full`, default): read the slots, fall back
+//!   to the relocation addend wherever the file slot is zero;
+//! * **snapshot** (`--mhy-method-pointers FILE`): a `u64` dump from a live
+//!   process, still supported for builds that ship no relocations at all.
+//!
+//! Either way the result is validated against the real ELF (executable
+//! PT_LOAD, 4-byte alignment) before anything is reported. A table that does
+//! not look like link-time code addresses is rejected rather than silently
+//! rewritten.
 
 use std::path::Path;
 
@@ -19,6 +23,7 @@ use crate::error::{Error, Result};
 use crate::utils::sha256_hex;
 
 const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
 const PF_X: u32 = 1;
 
 /// Minimal PT_LOAD map from raw ELF64 bytes.
@@ -26,8 +31,10 @@ const PF_X: u32 = 1;
 /// Deliberately not `Elf::new`: the MHY path must not depend on the standard
 /// parser succeeding, and only the three numbers per segment are needed.
 pub struct ElfSegmentMap {
-    /// `(vaddr, offset, filesz, memsz, flags)`
+    /// `(vaddr, offset, filesz, memsz, flags)` for every `PT_LOAD`.
     segments: Vec<(u64, u64, u64, u64, u32)>,
+    /// `(offset, filesz)` of `PT_DYNAMIC`, when present.
+    dynamic: Option<(u64, u64)>,
 }
 
 impl ElfSegmentMap {
@@ -59,6 +66,7 @@ impl ElfSegmentMap {
             ));
         }
         let mut segments = Vec::new();
+        let mut dynamic = None;
         for i in 0..e_phnum {
             let off = e_phoff as usize + i * e_phentsize;
             if off + 56 > data.len() {
@@ -84,6 +92,8 @@ impl ElfSegmentMap {
             let p_memsz = read_u64(off + 40);
             if p_type == PT_LOAD {
                 segments.push((p_vaddr, p_offset, p_filesz, p_memsz, p_flags));
+            } else if p_type == PT_DYNAMIC {
+                dynamic = Some((p_offset, p_filesz));
             }
         }
         if segments.is_empty() {
@@ -91,7 +101,12 @@ impl ElfSegmentMap {
                 "ELF image has no PT_LOAD segment".into(),
             ));
         }
-        Ok(Self { segments })
+        Ok(Self { segments, dynamic })
+    }
+
+    /// File `(offset, size)` of the `PT_DYNAMIC` table.
+    pub fn dynamic_segment(&self) -> Option<(u64, u64)> {
+        self.dynamic
     }
 
     /// Is `va` inside a loadable segment that is marked executable?
@@ -112,6 +127,15 @@ impl ElfSegmentMap {
             }
         }
         None
+    }
+
+    /// Largest VA backed by file bytes, i.e. the end of the last `p_filesz`.
+    pub fn max_file_end(&self) -> u64 {
+        self.segments
+            .iter()
+            .map(|&(vaddr, _, filesz, _, _)| vaddr.saturating_add(filesz))
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn executable_ranges(&self) -> Vec<(u64, u64)> {
@@ -136,6 +160,15 @@ pub struct MethodPointerStats {
     pub snapshot_sha256: Option<String>,
     /// Share of the entries that are non-zero executable addresses, 0.0–1.0.
     pub executable_ratio: f64,
+    /// Link-time VA of the flat table, when read out of the binary.
+    pub table_va: Option<u64>,
+    /// Non-zero entries whose value came from a RELATIVE relocation addend.
+    pub from_relocation: u64,
+    /// Non-zero entries whose value was already present in the file bytes.
+    pub from_file: u64,
+    /// How the table was obtained: `static` (binary + relocations) or
+    /// `snapshot` (a `u64` dump from a live process).
+    pub source: Option<&'static str>,
 }
 
 impl MethodPointerStats {
@@ -149,12 +182,16 @@ impl MethodPointerStats {
             "executable_ratio": self.executable_ratio,
             "min_entry_va": self.min_va.map(|v| format!("{v:#X}")),
             "max_entry_va": self.max_va.map(|v| format!("{v:#X}")),
+            "method_pointers_va": self.table_va.map(|v| format!("{v:#X}")),
+            "entries_from_relocation": self.from_relocation,
+            "entries_from_file": self.from_file,
+            "source": self.source,
             "snapshot_sha256": self.snapshot_sha256,
         })
     }
 }
 
-/// Loaded flat `methodPointers[]` snapshot: `u64` per global method id.
+/// Loaded flat `methodPointers[]`: `u64` per global method id.
 pub struct MethodPointers {
     pub entries: Vec<u64>,
     pub stats: MethodPointerStats,
@@ -167,6 +204,41 @@ impl std::fmt::Debug for MethodPointers {
             .field("stats", &self.stats)
             .finish_non_exhaustive()
     }
+}
+
+/// Shared acceptance checks for both sources (snapshot and static read).
+fn finish_stats(
+    stats: &mut MethodPointerStats,
+    entries: &[u64],
+    unaligned_samples: Vec<String>,
+) -> Result<()> {
+    if stats.nonzero == 0 {
+        return Err(Error::InvalidFormat(
+            "Method-pointer table is entirely zero; nothing to map".into(),
+        ));
+    }
+    if stats.executable_ratio < 0.90 {
+        return Err(Error::InvalidFormat(format!(
+            "Only {:.2}% of non-zero methodPointers[] entries land in an executable PT_LOAD \
+             segment (sample: {}). These are not link-time code VAs — a runtime snapshot most \
+             likely still carries a load bias; subtract it before feeding it here.",
+            stats.executable_ratio * 100.0,
+            unaligned_samples.join(", ")
+        )));
+    }
+    if stats.aligned != stats.nonzero {
+        return Err(Error::InvalidFormat(format!(
+            "{} non-zero entries are not 4-byte aligned (ARM64 instruction alignment), \
+             e.g. {}; the table does not hold plain code VAs",
+            stats.nonzero - stats.aligned,
+            unaligned_samples.join(", ")
+        )));
+    }
+    let mut sorted: Vec<u64> = entries.iter().copied().filter(|v| *v != 0).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    stats.unique = sorted.len() as u64;
+    Ok(())
 }
 
 impl MethodPointers {
@@ -205,6 +277,7 @@ impl MethodPointers {
         let mut entries = Vec::with_capacity(total as usize);
         let mut stats = MethodPointerStats {
             total,
+            source: Some("snapshot"),
             ..Default::default()
         };
         let mut unaligned_samples = Vec::new();
@@ -232,30 +305,7 @@ impl MethodPointers {
         } else {
             stats.executable as f64 / stats.nonzero as f64
         };
-
-        if stats.nonzero == 0 {
-            return Err(Error::InvalidFormat(
-                "Method-pointer snapshot is entirely zero; nothing to map".into(),
-            ));
-        }
-        if stats.executable_ratio < 0.90 {
-            return Err(Error::InvalidFormat(format!(
-                "Only {:.2}% of non-zero snapshot entries land in an executable PT_LOAD \
-                 segment (sample: {}). This snapshot does not hold link-time code VAs — \
-                 most likely it still carries runtime addresses with a load bias applied; \
-                 subtract the bias before feeding it here.",
-                stats.executable_ratio * 100.0,
-                unaligned_samples.join(", ")
-            )));
-        }
-        if stats.aligned != stats.nonzero {
-            return Err(Error::InvalidFormat(format!(
-                "{} non-zero entries are not 4-byte aligned (ARM64 instruction alignment), \
-                 e.g. {}; the snapshot is not plain code VAs",
-                stats.nonzero - stats.aligned,
-                unaligned_samples.join(", ")
-            )));
-        }
+        finish_stats(&mut stats, &entries, unaligned_samples)?;
 
         let sha = Some(sha256_hex(&bytes));
         if let Some(expected) = expected_sha256 {
@@ -269,11 +319,84 @@ impl MethodPointers {
         }
         stats.snapshot_sha256 = sha;
 
-        let mut sorted: Vec<u64> = entries.iter().copied().filter(|v| *v != 0).collect();
-        sorted.sort_unstable();
-        sorted.dedup();
-        stats.unique = sorted.len() as u64;
+        Ok(Self { entries, stats })
+    }
 
+
+    /// Build the table straight from the binary: `table_va` + relocations.
+    ///
+    /// Every slot is `max(file u64, relocation addend)`. On this build the whole
+    /// window is zero in the file, so the addend is the only source; a build
+    /// that ships the array eagerly would use the file bytes instead. Slots
+    /// covered by neither stay zero and are simply not mapped.
+    pub fn load_static(
+        data: &[u8],
+        elfs: &ElfSegmentMap,
+        table_va: u64,
+        count: u64,
+        relocs: &crate::il2cpp::mhy_relocs::RelocationMap,
+    ) -> Result<Self> {
+        let table_off = elfs.file_offset(table_va).ok_or_else(|| {
+            Error::InvalidFormat(format!(
+                "methodPointers[] VA {table_va:#X} is not covered by any PT_LOAD"
+            ))
+        })?;
+        // The array must be fully backed by the image; a partial read would
+        // silently shift every index after the hole.
+        let end = table_off
+            .checked_add(count.saturating_mul(8))
+            .ok_or_else(|| Error::InvalidFormat("methodPointers[] size overflows".into()))?;
+        let slots = data.get(table_off as usize..end as usize).ok_or_else(|| {
+            Error::InvalidFormat(format!(
+                "methodPointers[] {table_off:#X}..{end:#X} ({count} × u64) is not fully inside                  the {}-byte image",
+                data.len()
+            ))
+        })?;
+
+        let mut entries = Vec::with_capacity(count as usize);
+        let mut stats = MethodPointerStats {
+            total: count,
+            table_va: Some(table_va),
+            source: Some("static"),
+            ..Default::default()
+        };
+        let mut unaligned_samples = Vec::new();
+        for (i, chunk) in slots.chunks_exact(8).enumerate() {
+            let file_value = u64::from_le_bytes(chunk.try_into().unwrap());
+            let slot_va = table_va + 8 * i as u64;
+            let value = match relocs.addend_at(slot_va) {
+                Some(addend) if addend != 0 => {
+                    stats.from_relocation += 1;
+                    addend
+                }
+                _ => {
+                    if file_value != 0 {
+                        stats.from_file += 1;
+                    }
+                    file_value
+                }
+            };
+            if value != 0 {
+                stats.nonzero += 1;
+                if value % 4 == 0 {
+                    stats.aligned += 1;
+                } else if unaligned_samples.len() < 4 {
+                    unaligned_samples.push(format!("{value:#X}"));
+                }
+                if elfs.is_executable(value) {
+                    stats.executable += 1;
+                }
+                stats.min_va = Some(stats.min_va.map_or(value, |m| m.min(value)));
+                stats.max_va = Some(stats.max_va.map_or(value, |m| m.max(value)));
+            }
+            entries.push(value);
+        }
+        stats.executable_ratio = if stats.nonzero == 0 {
+            0.0
+        } else {
+            stats.executable as f64 / stats.nonzero as f64
+        };
+        finish_stats(&mut stats, &entries, unaligned_samples)?;
         Ok(Self { entries, stats })
     }
 
@@ -289,6 +412,7 @@ impl MethodPointers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::il2cpp::mhy_relocs::RelocationMap;
 
     fn fake_elf(segments: &[(u64, u64, u64, u32)]) -> Vec<u8> {
         let phnum = segments.len();
@@ -352,6 +476,131 @@ mod tests {
         let err = MethodPointers::load(&path, 2, None, &map).unwrap_err();
         assert!(format!("{err}").contains("executable PT_LOAD"));
         std::fs::remove_file(path).ok();
+    }
+
+    /// Two PT_LOADs whose file bytes hold `slots`, plus a relocation map.
+    fn static_fixture(slots: &[u64], relocs: &[(u64, u64)]) -> (Vec<u8>, ElfSegmentMap, RelocationMap) {
+        // Layout: R-X at VA 0 / off 0 (0x1000), RW at VA 0x2000 / off 0x1000.
+        // Executed code lives at 0x100.. in the first segment, the table at
+        // VA 0x2000 (file offset 0x1000).
+        let mut data = fake_elf(&[(0, 0, 0x1000, PF_X), (0x2000, 0x1000, 0x1000, 6)]);
+        data.resize(0x2000, 0);
+        let rel = RelocationMap::from_relative_pairs(relocs.iter().copied());
+        let table_off = 0x1000;
+        for (i, v) in slots.iter().enumerate() {
+            let off = table_off + i * 8;
+            data[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        let map = ElfSegmentMap::from_elf64(&data).unwrap();
+        (data, map, rel)
+    }
+
+    #[test]
+    fn static_read_uses_relocation_addends_for_zero_slots() {
+        // Slots are zero in the file; the relocations supply the code VAs.
+        let (data, map, rel) = static_fixture(
+            &[0, 0, 0, 0],
+            &[(0x2000, 0x104), (0x2008, 0x200), (0x2018, 0x800)],
+        );
+        let mp = MethodPointers::load_static(&data, &map, 0x2000, 4, &rel).unwrap();
+        assert_eq!(mp.entries, vec![0x104, 0x200, 0, 0x800]);
+        assert_eq!(mp.stats.nonzero, 3);
+        assert_eq!(mp.stats.from_relocation, 3);
+        assert_eq!(mp.stats.from_file, 0);
+        assert_eq!(mp.stats.table_va, Some(0x2000));
+        assert_eq!(mp.stats.source, Some("static"));
+        assert_eq!(mp.entry_file_offset(&map, 1), Some(0x200));
+    }
+
+    #[test]
+    fn static_read_prefers_relocation_over_stale_file_bytes() {
+        // A file that already carries a value must not win over the relocation:
+        // the loader overwrites the slot, so the addend is the truth.
+        let (data, map, rel) = static_fixture(&[0x100, 0x100], &[(0x2000, 0x104)]);
+        let mp = MethodPointers::load_static(&data, &map, 0x2000, 2, &rel).unwrap();
+        assert_eq!(mp.entries[0], 0x104);
+        assert_eq!(mp.entries[1], 0x100);
+        assert_eq!(mp.stats.from_relocation, 1);
+        assert_eq!(mp.stats.from_file, 1);
+    }
+
+    #[test]
+    fn static_read_rejects_table_outside_the_image() {
+        let (data, map, rel) = static_fixture(&[0x100], &[]);
+        let err = MethodPointers::load_static(&data, &map, 0x2000, 4096, &rel).unwrap_err();
+        assert!(format!("{err}").contains("not fully inside"));
+        let err = MethodPointers::load_static(&data, &map, 0x9000, 1, &rel).unwrap_err();
+        assert!(format!("{err}").contains("not covered by any PT_LOAD"));
+    }
+
+    #[test]
+    fn static_read_rejects_non_code_values() {
+        // Non-executable targets must not be reported as code entry points.
+        let (data, map, rel) = static_fixture(&[0x100, 0x3000], &[]);
+        let err = MethodPointers::load_static(&data, &map, 0x2000, 2, &rel).unwrap_err();
+        assert!(format!("{err}").contains("executable PT_LOAD"));
+    }
+
+    /// Real-sample integration test: decode the packed relocations of a real
+    /// `.so` and rebuild `methodPointers[]` with no device involved.
+    /// Enabled only when `MHY_METADATA` and `MHY_PROFILE` are set.
+    #[test]
+    fn live_static_table_matches_the_sample() {
+        let (Ok(metadata_path), Ok(profile_path)) =
+            (std::env::var("MHY_METADATA"), std::env::var("MHY_PROFILE"))
+        else {
+            return;
+        };
+        let profile = crate::il2cpp::mhy_profile::MhyProfile::load(Path::new(&profile_path))
+            .expect("load MHY_PROFILE");
+        let binary = profile.fingerprint.binary_sha256.clone().expect("binary sha256");
+        // The profile names the build, not a path: take the `.so` from the same
+        // directory tree as the metadata sample.
+        let meta_path = std::path::Path::new(&metadata_path);
+        let mut so = None;
+        let mut dir = meta_path.parent();
+        while let Some(d) = dir {
+            for candidate in [d.join("libyuanshen.so"), d.join("lib/arm64-v8a/libyuanshen.so")] {
+                if candidate.is_file() {
+                    so = Some(candidate);
+                    break;
+                }
+            }
+            if so.is_some() {
+                break;
+            }
+            dir = d.parent();
+        }
+        let Some(so) = so else { return };
+        let data = std::fs::read(&so).expect("read libyuanshen.so");
+        assert_eq!(
+            crate::utils::sha256_hex(&data),
+            binary,
+            "the .so next to the metadata is not the build the profile was derived from"
+        );
+
+        let map = ElfSegmentMap::from_elf64(&data).expect("PT_LOAD map");
+        let Some(relocs) = crate::il2cpp::mhy_relocs::RelocationMap::from_elf64(&data, &map)
+            .expect("decode relocations")
+        else {
+            panic!("sample has no dynamic relocations");
+        };
+        let runtime = profile.runtime.expect("profile runtime block");
+        let table_va = runtime.method_pointers_va.expect("method_pointers_va");
+        let count = runtime.method_pointers_count.expect("method_pointers_count");
+
+        let mp = MethodPointers::load_static(&data, &map, table_va, count, &relocs)
+            .expect("static methodPointers[]");
+        assert_eq!(mp.stats.total, 715_976);
+        assert_eq!(mp.stats.nonzero, 694_058);
+        assert_eq!(mp.stats.executable, 694_058);
+        assert_eq!(mp.stats.unique, 694_055);
+        assert_eq!(mp.stats.from_relocation, 694_058);
+        assert_eq!(mp.stats.from_file, 0);
+
+        // The known first entries of this build, from the device namer.
+        assert_eq!(mp.entries[0], 0x0915_4144);
+        assert_eq!(mp.entries[3], 0x0A74_393C);
     }
 
     #[test]

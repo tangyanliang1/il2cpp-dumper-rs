@@ -219,10 +219,11 @@ impl MhyMetadata {
                 Some(stats) => {
                     let mut value = stats.to_json();
                     if let Some(obj) = value.as_object_mut() {
-                        obj.insert(
-                            "status".into(),
-                            serde_json::json!("implemented_p2_snapshot"),
-                        );
+                        let status = match stats.source {
+                            Some("static") => "implemented_p2_static",
+                            _ => "implemented_p2_snapshot",
+                        };
+                        obj.insert("status".into(), serde_json::json!(status));
                     }
                     value
                 }
