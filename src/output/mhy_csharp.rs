@@ -567,6 +567,35 @@ fn write_property<W: Write>(
     Ok(())
 }
 
+fn file_u64(input: &DumpCsInput<'_>, va: u64) -> Option<u64> {
+    let off = input.elfs?.file_offset(va)? as usize;
+    let bytes = input.binary?.get(off..off + 8)?;
+    Some(u64::from_le_bytes(bytes.try_into().ok()?))
+}
+
+fn file_u32(input: &DumpCsInput<'_>, va: u64) -> Option<u32> {
+    let off = input.elfs?.file_offset(va)? as usize;
+    let bytes = input.binary?.get(off..off + 4)?;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// Pointer slots in .data.rel.ro are zero in the file and supplied by APS2.
+fn pointer_at(input: &DumpCsInput<'_>, va: u64) -> Option<u64> {
+    if let Some(addend) = input.relocs.and_then(|r| r.addend_at(va)) {
+        return Some(addend);
+    }
+    file_u64(input, va).filter(|&value| value != 0)
+}
+
+fn type_index_from_va(input: &DumpCsInput<'_>, va: u64) -> Option<u32> {
+    let table = input.type_table?;
+    let relative = va.checked_sub(table.table_va)?;
+    if relative >= 16 * table.len() as u64 || relative % 16 != 0 {
+        return None;
+    }
+    Some((relative / 16) as u32)
+}
+
 /// Resolve one type recursively. GENERICINST `data` is a generic-class index;
 /// the class selects both its definition typeDef and an argument vector.
 fn resolved_type(input: &DumpCsInput<'_>, type_index: u32, depth: usize) -> Option<(String, String)> {
@@ -576,6 +605,28 @@ fn resolved_type(input: &DumpCsInput<'_>, type_index: u32, depth: usize) -> Opti
     let table = input.type_table?;
     let record = table.get(type_index.into())?;
     let kind = kind_name(record.kind).to_string();
+    if matches!(record.kind, 0x0f | 0x10 | 0x1d) {
+        let pointer = pointer_at(input, table.table_va + 16 * u64::from(type_index))?;
+        let element_index = type_index_from_va(input, pointer)?;
+        let element = resolved_type(input, element_index, depth + 1)?.0;
+        let suffix = match record.kind {
+            0x0f => "*",
+            0x10 => "&",
+            _ => "[]",
+        };
+        return Some((format!("{element}{suffix}"), kind));
+    }
+    if record.kind == 0x14 {
+        let descriptor = pointer_at(input, table.table_va + 16 * u64::from(type_index))?;
+        let element_pointer = pointer_at(input, descriptor)?;
+        let element_index = type_index_from_va(input, element_pointer)?;
+        let rank = file_u32(input, descriptor + 8)?;
+        if rank == 0 || rank > 64 {
+            return None;
+        }
+        let element = resolved_type(input, element_index, depth + 1)?.0;
+        return Some((format!("{element}[{}]", ",".repeat(rank as usize - 1)), kind));
+    }
     if record.kind != 0x15 {
         let (_, name) = resolve_type_label(table, input.decoder, input.types, type_index);
         if !name.is_empty() {
