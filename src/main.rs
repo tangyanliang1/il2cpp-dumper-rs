@@ -165,11 +165,17 @@ struct Cli {
         help_heading = "Container"
     )]
     mhy_method_pointers_bias: Option<u64>,
+    /// Companion startup-metadata.dat carrying the image/assembly table. When
+    /// omitted, a file with this name beside global-metadata.dat is discovered
+    /// automatically if the selected profile declares a startup layout.
+    #[arg(long = "mhy-startup-metadata", value_name = "FILE", help_heading = "Container")]
+    mhy_startup_metadata: Option<String>,
     /// Also write a `dump.cs` skeleton for the MHY backend. It contains only the
     /// facts this build exposes (names, per-type field offsets/static flags, field
     /// types where resolvable, parent type, method entry VAs, method return types
-    /// and parameters). Accessors, attributes and visibility stay marked
-    /// `<unresolved>` because their lanes are undecoded.
+    /// and parameters, interfaces, property accessors, method visibility, nested
+    /// ownership and image/assembly ranges when startup metadata is available.
+    /// Custom attributes and generic arguments stay marked `<unresolved>`.
     #[arg(long = "mhy-dump-cs", help_heading = "Output")]
     mhy_dump_cs: bool,
     /// Print the metadata/binary sample fingerprint (SHA-256, sizes, ELF build
@@ -409,6 +415,7 @@ fn run_mhy_stage(
     level: &str,
     method_pointers_path: Option<&std::path::Path>,
     method_pointers_bias: Option<u64>,
+    startup_metadata_path: Option<&std::path::Path>,
     dump_cs: bool,
 ) -> Result<()> {
     println!();
@@ -450,7 +457,22 @@ fn run_mhy_stage(
         print_info("ELF build id", id);
     }
 
-    let meta = MhyMetadata::new(metadata_bytes, profile)?;
+    let startup_path = startup_metadata_path.map(std::path::Path::to_path_buf).or_else(|| {
+        if profile.startup.is_none() {
+            return None;
+        }
+        let sibling = std::path::Path::new(metadata_path)
+            .parent()?
+            .join("startup-metadata.dat");
+        sibling.is_file().then_some(sibling)
+    });
+    let mut meta = MhyMetadata::new(metadata_bytes, profile)?;
+    if let Some(path) = startup_path.as_deref() {
+        let startup = std::fs::read(path)?;
+        meta.attach_startup(startup)?;
+        print_info("Startup metadata", &path.display().to_string());
+        print_success("Startup image table authenticated and loaded");
+    }
     print_info(
         "Payload base",
         &format!("0x{:X} ({})", meta.payload_base, meta.payload_base),
@@ -941,16 +963,14 @@ fn run_mhy_methods(
         prop_name_failures
     ));
     print_warn(
-        "property-index.tsv carries names only: attrs decodes to a single constant across all \
-         records and getter/setter lanes have no verified formula, so they stay unreported.",
+        "property-index.tsv is the compact name/owner index; decoded getter/setter slots and \
+         accessor-derived property types are rendered in dump.cs.",
     );
 
     // ---- interface-slot-index.tsv -------------------------------------------
-    // The 6-byte slot table is internally consistent (type index < 751,345 for
-    // every record, vtable slot <= 249), but the typeDef start/count lane does
-    // not partition it, so rows are not attributed to a declaring type. With
-    // the static Il2CppType[] the interface itself can still be named, which
-    // is a different question from who declared it.
+    // This file intentionally keeps one row per raw table entry. dump.cs expands
+    // the typeDef spans into owner lines; spans are shared across a hierarchy,
+    // so their 104,080 uses are not a partition of the 48,607 raw entries.
     let slot_count = decoder.interface_slot_count();
     let slot_path = dir.join("interface-slot-index.tsv");
     let mut slot_names = 0u32;
@@ -981,8 +1001,8 @@ fn run_mhy_methods(
         }
     }
     print_success(&format!(
-        "Interface slots: {} ({} rows, {} named via Il2CppType, {} unnamed, owner \
-         attribution withheld)",
+        "Interface slots: {} ({} rows, {} named via Il2CppType, {} unnamed; raw entries here, \
+         owner expansion in dump.cs)",
         style(slot_path.display().to_string()).white().bold(),
         slot_count,
         slot_names,
@@ -1079,10 +1099,10 @@ fn run_mhy_methods(
         ));
         print_warn(
             "dump.cs is a skeleton: parent type, method signature, parameter names, \
-             implemented interfaces, property accessors, the property type, method visibility and \
-             static/virtual/abstract flags are decoded, but custom attributes, image/assembly and \
-             generic arguments are still marked unresolved, \
-             and field offsets are per-type metadata layout, not live-object offsets. \
+             implemented interfaces, property accessors, the property type, method visibility, \
+             static/virtual/abstract flags, nested ownership and (with startup metadata) \
+             image/assembly ranges are decoded. Custom attributes and generic arguments remain \
+             unresolved, and field offsets are per-type metadata layout, not live-object offsets. \
              It is not intended to compile.",
         );
     }
@@ -2715,6 +2735,7 @@ fn run() -> Result<()> {
             level,
             cli.mhy_method_pointers.as_deref().map(std::path::Path::new),
             cli.mhy_method_pointers_bias,
+            cli.mhy_startup_metadata.as_deref().map(std::path::Path::new),
             cli.mhy_dump_cs,
         )?;
         return Ok(());

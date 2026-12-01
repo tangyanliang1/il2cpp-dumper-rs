@@ -95,6 +95,15 @@ pub struct MhyRuntime {
     pub provenance: Option<String>,
 }
 
+/// `startup-metadata.dat` inputs used by the image/assembly constructor.
+/// `images` is an absolute file range in the startup file, not payload-relative.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MhyStartup {
+    pub images: MhyStridedSection,
+    pub sha256: Option<String>,
+    pub size: Option<u64>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct MhyProfile {
     #[serde(default)]
@@ -113,6 +122,8 @@ pub struct MhyProfile {
     pub pools: BTreeMap<String, MhyPool>,
     #[serde(default)]
     pub runtime: Option<MhyRuntime>,
+    #[serde(default)]
+    pub startup: Option<MhyStartup>,
     #[serde(default)]
     pub provenance: Option<serde_json::Value>,
     #[serde(default)]

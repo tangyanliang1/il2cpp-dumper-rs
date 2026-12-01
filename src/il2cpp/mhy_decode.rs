@@ -98,6 +98,36 @@ const PR_GETTER_XOR: u16 = 0xB3FC;
 /// Decoded `0xFFFF` in either accessor lane means "no accessor".
 const PR_ACCESSOR_NONE: u16 = 0xFFFF;
 
+// --- startup image records (40-byte source / 80-byte runtime) --------------
+// Recovered from the constructor at 0x46BDDB0..0x46BE0DC. The source record
+// base is X27-0x10; the position mask is a 64-bit accumulator, not `i >> 8`.
+const IMG_POSITION_STEP: u64 = 0x25F8_04F8_60;
+const IMG_POSITION_MUL: u64 = 0xA45B38;
+const IMG_POSITION_ADD: u64 = 0x1B75_DDE2_4FF8;
+const IMG_NAME_XOR: u32 = 0x0808_A4CF;
+const IMG_START_XOR: u32 = 0x4154_840A;
+const IMG_COUNT_ADD: u32 = 0xFBE7_2742;
+// These are the image descriptor's final semantic-word masks. The constructor
+// leaves the runtime word obfuscated, so both layers are required offline.
+const IMG_RUNTIME_START_XOR: u32 = 0x6492_405C;
+const IMG_RUNTIME_COUNT_XOR: u32 = 0x13DE_3D69;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MhyImage {
+    pub index: u32,
+    pub name: String,
+    pub type_start: u32,
+    pub type_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MhyImageCheck {
+    pub images: usize,
+    pub owned_types: u32,
+    pub unassigned_types: u32,
+    pub contiguous: bool,
+}
+
 /// One decoded typeDef record. Fields that cannot be recovered are `None`
 /// rather than fabricated values.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -533,6 +563,94 @@ impl<'a> MhyDecoder<'a> {
     pub fn type_outer_type_index(&self, t: u32) -> Result<Option<u32>> {
         let raw = self.rec_u32("type_defs", t as u64, 0x20)?;
         Ok((raw != TD_OUTER_SENTINEL).then(|| raw.wrapping_sub(TD_OUTER_SUB)))
+    }
+
+    /// Decode `startup-metadata.dat`'s 40-byte image records. No startup file
+    /// means an empty vector, which the renderer reports as unresolved rather
+    /// than silently inventing an assembly.
+    pub fn images(&self) -> Result<Vec<MhyImage>> {
+        let Some(startup) = self.meta.startup.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let layout = self.meta.profile.startup.as_ref().ok_or_else(|| {
+            Error::InvalidMetadata("startup data attached without a profile layout".into())
+        })?.images.clone();
+        if layout.stride != 40 {
+            return Err(Error::InvalidMetadata(format!(
+                "MHY image stride {} is not the decoded 40-byte layout", layout.stride
+            )));
+        }
+        let read_u32 = |record: usize, lane: usize| -> Result<u32> {
+            let at = record + lane * 4;
+            let bytes = startup.get(at..at + 4).ok_or_else(|| {
+                Error::InvalidMetadata("startup image record read past end of file".into())
+            })?;
+            Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
+        };
+
+        let mut images = Vec::with_capacity(layout.count as usize);
+        let mut expected_start = 0u32;
+        for i in 0..layout.count {
+            let record = (layout.offset + i * layout.stride) as usize;
+            let accumulator = (i as u64).wrapping_mul(IMG_POSITION_STEP);
+            let position = (accumulator >> 8)
+                .wrapping_mul(IMG_POSITION_MUL)
+                .wrapping_add(IMG_POSITION_ADD) >> 19;
+            let w29 = position as u32;
+            let name_token = (read_u32(record, 7)? ^ IMG_NAME_XOR).wrapping_sub(w29);
+            let name = self.string_from_token(name_token).ok_or_else(|| {
+                Error::InvalidMetadata(format!("image {i} has an undecodable name token {name_token:#X}"))
+            })?;
+            if !name.ends_with(".dll") {
+                return Err(Error::InvalidMetadata(format!(
+                    "image {i} decoded name {name:?} is not a .dll image name"
+                )));
+            }
+            // The constructor produces obfuscated runtime words; undo that
+            // last descriptor mask as well as the file-record lane.
+            let runtime_start = (read_u32(record, 2)? ^ IMG_START_XOR).wrapping_sub(w29)
+                ^ IMG_RUNTIME_START_XOR;
+            let type_start = runtime_start ^ IMG_RUNTIME_START_XOR;
+            let runtime_count = read_u32(record, 3)?.wrapping_sub(w29)
+                .wrapping_add(IMG_COUNT_ADD) ^ IMG_RUNTIME_COUNT_XOR;
+            let type_count = runtime_count ^ IMG_RUNTIME_COUNT_XOR;
+            if type_start != expected_start {
+                return Err(Error::InvalidMetadata(format!(
+                    "image {i} ({name}) starts at {type_start}, expected {expected_start}"
+                )));
+            }
+            expected_start = expected_start.checked_add(type_count).ok_or_else(|| {
+                Error::InvalidMetadata(format!("image {i} type range overflow"))
+            })?;
+            if expected_start > self.type_count() as u32 {
+                return Err(Error::InvalidMetadata(format!(
+                    "image {i} ({name}) ends at {expected_start}, past {} typeDefs",
+                    self.type_count()
+                )));
+            }
+            images.push(MhyImage { index: i as u32, name, type_start, type_count });
+        }
+        Ok(images)
+    }
+
+    /// Expand the compact image ranges once. Two trailing typeDefs in this
+    /// sample deliberately remain `None`; they are not folded into the last DLL.
+    pub fn type_image_map(&self) -> Result<(Vec<MhyImage>, Vec<Option<u32>>, MhyImageCheck)> {
+        let images = self.images()?;
+        let mut owners = vec![None; self.type_count() as usize];
+        for image in &images {
+            for t in image.type_start..image.type_start + image.type_count {
+                owners[t as usize] = Some(image.index);
+            }
+        }
+        let unassigned = owners.iter().filter(|owner| owner.is_none()).count() as u32;
+        let check = MhyImageCheck {
+            images: images.len(),
+            owned_types: self.type_count() as u32 - unassigned,
+            unassigned_types: unassigned,
+            contiguous: true,
+        };
+        Ok((images, owners, check))
     }
 
     pub fn type_count(&self) -> u64 {

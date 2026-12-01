@@ -9,12 +9,11 @@
 //! knowledge lives in a [`MhyProfile`] bound to a specific sample, so nothing
 //! here assumes numbers from another build.
 //!
-//! Stage status (see `docs/plans/mhy-il2cpp-dumper-rs-design.md`):
-//!
-//! * P0 — format identification, profile load, fingerprint + section report:
-//!   implemented here.
-//! * P1 — token string resolver, typeDef/methodDef/fieldDef decode: not yet.
-//! * P2 — runtime `methodPointers[]` mapping: not yet.
+//! Stage status (see `docs/plans/mhy-il2cpp-dumper-rs-design.md`): P0/P1 record
+//! decoding, P2 relocation-backed method pointers and Il2CppType[], plus the
+//! dump.cs skeleton are implemented. Startup image names and typeDef ranges are
+//! available when the authenticated companion file is attached. DummyDll,
+//! generic arguments and custom attributes remain closed.
 
 use std::path::{Path, PathBuf};
 
@@ -70,6 +69,9 @@ pub struct MhyMetadata {
     pub file_len: u64,
     pub sections: Vec<MhySectionBounds>,
     pub pools: Vec<MhyPoolBounds>,
+    /// Optional companion startup file. Image records live here, not in the
+    /// global metadata payload.
+    pub startup: Option<Vec<u8>>,
     /// Non-fatal oddities found while validating the profile.
     pub warnings: Vec<String>,
 }
@@ -133,8 +135,46 @@ impl MhyMetadata {
             file_len,
             sections,
             pools,
+            startup: None,
             warnings,
         })
+    }
+
+    /// Attach and authenticate the companion startup metadata. The image table
+    /// is an absolute file range (unlike global sections, which are payload
+    /// relative), so validate that extent before the decoder reads any record.
+    pub fn attach_startup(&mut self, data: Vec<u8>) -> Result<()> {
+        let startup = self.profile.startup.as_ref().ok_or_else(|| {
+            Error::InvalidMetadata(format!(
+                "MHY profile '{}' does not declare a startup image table",
+                self.profile.name
+            ))
+        })?;
+        if let Some(expected) = startup.size {
+            if data.len() as u64 != expected {
+                return Err(Error::InvalidMetadata(format!(
+                    "startup-metadata.dat size {} does not match profile size {expected}",
+                    data.len()
+                )));
+            }
+        }
+        if let Some(expected) = startup.sha256.as_deref() {
+            let actual = crate::utils::sha256_hex(&data);
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(Error::InvalidMetadata(format!(
+                    "startup-metadata.dat SHA-256 {actual} does not match profile {expected}"
+                )));
+            }
+        }
+        let end = startup.images.offset.checked_add(startup.images.byte_len())
+            .ok_or_else(|| Error::InvalidMetadata("startup image extent overflow".into()))?;
+        if end > data.len() as u64 {
+            return Err(Error::InvalidMetadata(format!(
+                "startup image table ends at {end}, past file size {}", data.len()
+            )));
+        }
+        self.startup = Some(data);
+        Ok(())
     }
 
     pub fn section(&self, name: &str) -> Option<&MhySectionBounds> {
@@ -272,6 +312,8 @@ impl MhyMetadata {
                 "method_visibility": true,
                 "method_flags": true,
                 "method_vtable_slots": true,
+                "image_assembly_names": self.startup.is_some(),
+                "image_typedef_ranges": self.startup.is_some(),
                 "parent_chain": typed,
                 "events": false,
                 "generic_arguments": false,

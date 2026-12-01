@@ -13,7 +13,10 @@
 //! | method return type, parameter count/start, parameter types+names | **known** — lanes `+0x04` / `+0x08` / `+0x18` plus `parameter_defs` (design doc §0.15). Counts sum to exactly 530,105 = `parameter_defs.count` |
 //! | property accessors | **known** — `setter u16 @+0x06`, `getter u16 @+0x08`, both class-local method slots (`method_start + slot`); `attrs` decodes to `0` for all 113,585 records (design doc §0.16) |
 //! | property type | **known via the accessor** — getter return type, else setter's first parameter; metadata stores no property type |
-//! | visibility / attributes / generic arguments | **unknown** |
+//! | method visibility / flags / vtable slots | known from methodDef attributes; fieldDef has no field-visibility word |
+//! | nested ownership | known from the typeDef +0x20 lane, exactly matching the nested_types set |
+//! | image/assembly name and typeDef range | known when authenticated startup-metadata.dat is loaded; 86,627 owned + 2 explicitly unassigned |
+//! | custom attributes / generic arguments | **unknown** |
 //!
 //! Emitting the file is opt-in (`--mhy-dump-cs`). The capability report raises
 //! `field_type_names` / `parent_chain` only when the `Il2CppType[]` array is
@@ -25,7 +28,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::Result;
-use crate::il2cpp::mhy_decode::{MhyDecoder, MhyMethodFlags, MhyTypeDef};
+use crate::il2cpp::mhy_decode::{MhyDecoder, MhyImage, MhyImageCheck, MhyMethodFlags, MhyTypeDef};
 use crate::il2cpp::mhy_runtime::{ElfSegmentMap, MethodPointers};
 use crate::il2cpp::mhy_types::{resolve_parent, resolve_type_label, ParentRef, TypeTable};
 
@@ -50,16 +53,38 @@ pub fn write(dir: &Path, input: &DumpCsInput<'_>) -> Result<PathBuf> {
     // Built once: the type table is 672k records, so the nested scan is shared
     // with the header line.
     let (nested, nest_stats) = nested_map(input)?;
-    write_header(&mut out, input, &parents, &nest_stats)?;
+    let (images, image_owners, image_stats) = input.decoder.type_image_map()?;
+    write_header(&mut out, input, &parents, &nest_stats, &image_stats)?;
+    if !images.is_empty() {
+        write_image_index(dir, &images)?;
+    }
     // `typeDef -> Il2CppType kind`, built once: the type table is 672k records and
     // scanning it per type would be quadratic.
     let byval_kind = byval_kinds(input.type_table);
     for def in input.types {
-        write_type(&mut out, input, def, &byval_kind, &nested)?;
+        let image = if images.is_empty() {
+            UNRESOLVED.to_string()
+        } else {
+            image_owners[def.index as usize]
+                .and_then(|index| images.get(index as usize))
+                .map(|image| image.name.clone())
+                .unwrap_or_else(|| "<unassigned>".to_string())
+        };
+        write_type(&mut out, input, def, &byval_kind, &nested, &image)?;
     }
     writeln!(out, "// end of dump.cs — {} types", input.types.len())?;
     out.flush()?;
     Ok(path)
+}
+
+fn write_image_index(dir: &Path, images: &[MhyImage]) -> Result<()> {
+    let mut out = BufWriter::new(fs::File::create(dir.join("image-index.tsv"))?);
+    writeln!(out, "image_id\tname\ttype_start\ttype_count")?;
+    for image in images {
+        writeln!(out, "{}\t{}\t{}\t{}", image.index, image.name, image.type_start, image.type_count)?;
+    }
+    out.flush()?;
+    Ok(())
 }
 
 /// How each typeDef's parent resolved; printed in the header so a reader can
@@ -99,6 +124,7 @@ fn write_header<W: Write>(
     input: &DumpCsInput<'_>,
     parents: &ParentStats,
     nest: &NestStats,
+    images: &MhyImageCheck,
 ) -> Result<()> {
     writeln!(
         out,
@@ -106,11 +132,17 @@ fn write_header<W: Write>(
     )?;
     writeln!(out, "// profile : {}", input.profile_name)?;
     writeln!(out, "// binary  : sha256 {}", input.binary_sha256)?;
-    writeln!(
-        out,
-        "// types   : {} (typeDef order; not an assembly layout)",
-        input.types.len()
-    )?;
+    writeln!(out, "// types   : {} (typeDef order)", input.types.len())?;
+    if images.images == 0 {
+        writeln!(out, "// images  : <unresolved> (startup-metadata.dat not loaded)")?;
+    } else {
+        writeln!(
+            out,
+            "// images  : {} assemblies / {} owned typeDefs / {} unassigned, start_mismatch:0",
+            images.images, images.owned_types, images.unassigned_types
+        )?;
+        writeln!(out, "//           names + type ranges come from startup-metadata.dat (74 x 40 B records)")?;
+    }
     let total = input.types.len();
     let resolved = if total == 0 {
         0.0
@@ -243,13 +275,17 @@ fn write_header<W: Write>(
         out,
         "//             MethodAttributes), impl attributes (+0x10) and the vtable slot (+0x16)."
     )?;
+    if images.images != 0 {
+        writeln!(out, "//             image/assembly names and their contiguous typeDef ranges.")?;
+    }
     writeln!(
         out,
         "// UNKNOWN   : attributes (custom attributes), method generic-container slot semantics"
     )?;
     writeln!(
         out,
-        "//             beyond the index itself, generic arguments, image/assembly."
+        "//             beyond the index itself, generic arguments{}.",
+        if images.images == 0 { ", image/assembly (startup file absent)" } else { "" }
     )?;
     writeln!(
         out,
@@ -315,6 +351,7 @@ fn write_type<W: Write>(
     def: &MhyTypeDef,
     byval_kind: &HashMap<u32, u8>,
     nested: &HashMap<u32, Vec<u32>>,
+    image: &str,
 ) -> Result<()> {
     let name = def.display_name();
     let name = if name.is_empty() {
@@ -325,8 +362,9 @@ fn write_type<W: Write>(
     writeln!(out)?;
     writeln!(
         out,
-        "// namespace: {} | typeDef={} fields={} methods={}",
+        "// namespace: {} | image={} | typeDef={} fields={} methods={}",
         def.namespace.as_deref().unwrap_or("-"),
+        image,
         def.index,
         def.field_count,
         def.method_count
@@ -707,8 +745,14 @@ mod tests {
             return;
         };
         let data = std::fs::read(&metadata_path).expect("read metadata");
-        let meta = crate::il2cpp::mhy::MhyMetadata::new(data, profile.clone())
+        let mut meta = crate::il2cpp::mhy::MhyMetadata::new(data, profile.clone())
             .expect("parse metadata");
+        let startup_path = std::path::Path::new(&metadata_path)
+            .parent().unwrap().join("startup-metadata.dat");
+        if startup_path.is_file() {
+            meta.attach_startup(std::fs::read(&startup_path).expect("read startup metadata"))
+                .expect("attach startup metadata");
+        }
         let decoder = MhyDecoder::new(&meta);
         let types: Vec<MhyTypeDef> = (0..decoder.type_count() as u32)
             .map(|t| decoder.type_def(t).expect("type_def"))
@@ -742,6 +786,35 @@ mod tests {
         )
         .unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
+        // Image/assembly ownership comes from the startup constructor's actual
+        // record lanes, not from the historical live descriptor mirror.
+        assert!(text.contains(
+            "// images  : 74 assemblies / 86627 owned typeDefs / 2 unassigned, start_mismatch:0"
+        ));
+        assert!(text.contains(
+            "// namespace: - | image=mscorlib.dll | typeDef=0 "
+        ));
+        assert!(text.contains(
+            "// namespace: System | image=mscorlib.dll | typeDef=366 "
+        ));
+        assert!(text.contains(
+            "// namespace: UnityEngine | image=UnityEngine.CoreModule.dll | typeDef=2323 "
+        ));
+        assert!(text.contains(
+            "// namespace: motion4hi | image=Assembly-CSharp-firstpass.dll | typeDef=8807 "
+        ));
+        let image_index = std::fs::read_to_string(dir.join("image-index.tsv")).unwrap();
+        assert!(image_index.starts_with("image_id\tname\ttype_start\ttype_count\n0\tmscorlib.dll\t0\t1324\n"));
+        assert!(image_index.contains("\n6\tUnityEngine.CoreModule.dll\t2157\t522\n"));
+        assert!(image_index.contains("\n73\tAssembly-CSharp.dll\t10862\t75765\n"));
+        assert_eq!(image_index.lines().count(), 75);
+        let (images, owners, image_check) = decoder.type_image_map().unwrap();
+        assert_eq!(images.len(), 74);
+        assert_eq!(image_check.owned_types, 86_627);
+        assert_eq!(image_check.unassigned_types, 2);
+        assert_eq!(owners[86627], None);
+        assert_eq!(owners[86628], None);
+        assert_eq!(images.last().unwrap().type_start + images.last().unwrap().type_count, 86_627);
         // Inheritance is now decoded: Vector3 derives from System.ValueType,
         // ACTCamera from UnityEngine.MonoBehaviour, UnityEngine.Object from
         // System.Object (which is a root and gets no base clause).
@@ -903,6 +976,7 @@ mod tests {
         // ordinary ones.
         assert!(text.contains(": <genericinst type_index="));
         std::fs::remove_file(&path).ok();
+        std::fs::remove_file(dir.join("image-index.tsv")).ok();
         std::fs::remove_dir(&dir).ok();
     }
 
