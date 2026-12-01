@@ -54,6 +54,16 @@ const MD_RET_TYPE_XOR: u32 = 0x3549_6468;
 const MD_PARAM_START_SUB: u32 = 298_521_250;
 /// `u8[+0x18]`: parameter count, byte lane on the same `pos` mask, `+ 0x2B`.
 const MD_PARAM_COUNT_ADD: u32 = 0x2B;
+/// `u16[+0x10]`: `MethodImplAttributes` (`^ 0xF881`, then the mask).
+const MD_IMPL_XOR: u16 = 0xF881;
+/// `u16[+0x12]`: `MethodAttributes` (additive `+30120`, then the mask).
+const MD_ATTR_ADD: u16 = 30_120;
+/// `u16[+0x14]`: generic-container slot (`^ 0xA2ED`), `0xFFFF` = not generic.
+const MD_GEN_XOR: u16 = 0xA2ED;
+/// `u16[+0x16]`: vtable slot (additive `+18334`), `0xFFFF` = not virtual.
+const MD_SLOT_ADD: u16 = 18_334;
+/// Shared "none" sentinel of the two optional `methodDef` lanes.
+const MD_LANE_NONE: u16 = 0xFFFF;
 
 // --- fieldDef (8-byte record) ---------------------------------------------
 const FD_POS_MUL: u32 = -1_030_522_916i32 as u32; // -1030522916
@@ -146,6 +156,95 @@ pub struct MhyMethodSignature {
     /// First parameter index; `None` exactly when `parameter_count == 0`.
     pub parameter_start: Option<u32>,
     pub parameter_count: u8,
+}
+
+/// Decoded method attribute lanes.
+///
+/// `MethodInfo::Get` (`sub_46B2C2C`) writes all four through the same
+/// per-record `pos` mask the name lane uses:
+///
+/// ```text
+/// MethodInfo+0x2A (iflags)   = (u16[+0x10] ^ 0xF881) - pos
+/// MethodInfo+0x28 (attrs)    =  u16[+0x12]           - pos + 30120
+/// MethodInfo+0x20 (gen slot) = (u16[+0x14] ^ 0xA2ED) - pos
+/// MethodInfo+0x2C (vtable)   =  u16[+0x16]           - pos + 18334
+/// ```
+///
+/// `0xFFFF` in either optional lane is the runtime's "none" sentinel. The
+/// attribute lane is a real `MethodAttributes` word: its access nibble splits
+/// 459,181 public / 159,322 private / 63,704 family / 33,712 assembly /
+/// 57 famorassem, `0x1000` (RTSpecialName) lands on `.ctor`/`.cctor`, and the
+/// virtual bit is set on exactly the 239,920 methods whose `+0x16` lane is not
+/// the sentinel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MhyMethodFlags {
+    pub attributes: u16,
+    pub impl_attributes: u16,
+    pub generic_container: Option<u16>,
+    pub vtable_slot: Option<u16>,
+}
+
+impl MhyMethodFlags {
+    /// `MethodAttributes` access nibble (1 private … 6 public, 0 = unset).
+    pub fn access(&self) -> u16 {
+        self.attributes & 0x7
+    }
+
+    pub fn is_static(&self) -> bool {
+        self.attributes & 0x10 != 0
+    }
+
+    pub fn is_virtual(&self) -> bool {
+        self.attributes & 0x40 != 0
+    }
+
+    pub fn is_abstract(&self) -> bool {
+        self.attributes & 0x400 != 0
+    }
+
+    pub fn is_final(&self) -> bool {
+        self.attributes & 0x20 != 0
+    }
+
+    /// `RTSpecialName` + `SpecialName`: the runtime's marking for `.ctor`/`.cctor`.
+    pub fn is_constructor(&self) -> bool {
+        self.attributes & 0x1800 == 0x1800
+    }
+
+    /// C# access modifier, or `None` for the (unseen here) `0` nibble.
+    pub fn visibility(&self) -> Option<&'static str> {
+        Some(match self.access() {
+            1 => "private",
+            2 => "private protected",
+            3 => "internal",
+            4 => "protected",
+            5 => "protected internal",
+            6 => "public",
+            _ => return None,
+        })
+    }
+}
+
+/// Visibility histogram plus the two cross-lane invariants the attribute word
+/// satisfies: the vtable slot appears exactly on virtual methods, and
+/// `RTSpecialName` lands on constructors.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MethodVisibilityCheck {
+    pub methods: u64,
+    pub public: u64,
+    pub private: u64,
+    pub protected: u64,
+    pub internal: u64,
+    pub protected_internal: u64,
+    pub private_protected: u64,
+    /// Access nibble `0` or `7`; both are unused by `MethodAttributes` here.
+    pub unset: u64,
+    pub static_methods: u64,
+    pub virtual_methods: u64,
+    pub abstract_methods: u64,
+    pub constructors: u64,
+    /// Methods where `vtable_slot.is_some() != is_virtual()`; expect `0`.
+    pub slot_virtual_mismatch: u64,
 }
 
 /// Whole-table consistency of the parameter lanes.
@@ -463,6 +562,66 @@ impl<'a> MhyDecoder<'a> {
             parameter_start: (start != u32::MAX).then_some(start),
             parameter_count: count,
         })
+    }
+
+    /// Attributes / impl-attributes / generic slot / vtable slot of method `m`.
+    pub fn method_flags(&self, m: u32) -> Result<MhyMethodFlags> {
+        let pos = self.method_pos(m) as u16;
+        let impl_attributes = ((self.rec_u16("method_defs", m as u64, 0x10)? ^ MD_IMPL_XOR)
+            .wrapping_sub(pos))
+            & MD_LANE_NONE;
+        let attributes = (self
+            .rec_u16("method_defs", m as u64, 0x12)?
+            .wrapping_sub(pos)
+            .wrapping_add(MD_ATTR_ADD))
+            & MD_LANE_NONE;
+        let generic = (self.rec_u16("method_defs", m as u64, 0x14)? ^ MD_GEN_XOR)
+            .wrapping_sub(pos)
+            & MD_LANE_NONE;
+        let slot = (self
+            .rec_u16("method_defs", m as u64, 0x16)?
+            .wrapping_sub(pos)
+            .wrapping_add(MD_SLOT_ADD))
+            & MD_LANE_NONE;
+        Ok(MhyMethodFlags {
+            attributes,
+            impl_attributes,
+            generic_container: (generic != MD_LANE_NONE).then_some(generic),
+            vtable_slot: (slot != MD_LANE_NONE).then_some(slot),
+        })
+    }
+
+    /// Whole-table visibility histogram, used for the dump header line.
+    pub fn method_visibility_check(&self) -> Result<MethodVisibilityCheck> {
+        let mut check = MethodVisibilityCheck::default();
+        for m in 0..self.method_count() as u32 {
+            let flags = self.method_flags(m)?;
+            check.methods += 1;
+            match flags.access() {
+                1 => check.private += 1,
+                2 => check.private_protected += 1,
+                3 => check.internal += 1,
+                4 => check.protected += 1,
+                5 => check.protected_internal += 1,
+                6 => check.public += 1,
+                _ => check.unset += 1,
+            }
+            if flags.is_static() {
+                check.static_methods += 1;
+            }
+            if flags.is_abstract() {
+                check.abstract_methods += 1;
+            } else if flags.is_virtual() {
+                check.virtual_methods += 1;
+            }
+            if flags.vtable_slot.is_some() != flags.is_virtual() {
+                check.slot_virtual_mismatch += 1;
+            }
+            if flags.is_constructor() {
+                check.constructors += 1;
+            }
+        }
+        Ok(check)
     }
 
     /// Parameter `j` of method `m`, or `None` when the method has no such slot.
@@ -908,6 +1067,43 @@ mod tests {
         let pos = MD_NAME_POS_MUL.wrapping_mul(0).wrapping_add(MD_NAME_POS_ADD) ^ MD_NAME_POS_XOR;
         let expected = (0u32 ^ MD_NAME_XOR).wrapping_sub(pos);
         assert_eq!(dec.method_name_index(0).unwrap(), expected);
+    }
+
+    #[test]
+    fn method_flags_lane_roundtrip() {
+        // Encode a known attribute word into the four `methodDef` lanes and
+        // decode it back: `.cctor` (private static, RTSpecialName|SpecialName)
+        // with impl-attributes 0x1000, no generic slot and vtable slot 12.
+        let profile: MhyProfile = serde_json::from_str(PROFILE).unwrap();
+        let mut data = fixture_data([0u8; 70]);
+        const BASE: usize = 16;
+        const MD: usize = BASE + 70;
+        let pos = (MD_NAME_POS_MUL.wrapping_mul(0).wrapping_add(MD_NAME_POS_ADD) ^ MD_NAME_POS_XOR)
+            as u16;
+        let want_attrs = 0x1891u16;
+        let want_impl = 0x1000u16;
+        let want_slot = 12u16;
+        let raw_attrs = want_attrs.wrapping_sub(MD_ATTR_ADD).wrapping_add(pos);
+        let raw_impl = want_impl.wrapping_add(pos) ^ MD_IMPL_XOR;
+        let raw_slot = want_slot.wrapping_sub(MD_SLOT_ADD).wrapping_add(pos);
+        data[MD + 0x10..MD + 0x12].copy_from_slice(&raw_impl.to_le_bytes());
+        data[MD + 0x12..MD + 0x14].copy_from_slice(&raw_attrs.to_le_bytes());
+        // The sentinel is a *decoded* value, so it has to be encoded too.
+        let raw_gen = MD_LANE_NONE.wrapping_add(pos) ^ MD_GEN_XOR;
+        data[MD + 0x14..MD + 0x16].copy_from_slice(&raw_gen.to_le_bytes());
+        data[MD + 0x16..MD + 0x18].copy_from_slice(&raw_slot.to_le_bytes());
+        let meta = MhyMetadata::new(data, profile).unwrap();
+        let dec = MhyDecoder::new(&meta);
+        let flags = dec.method_flags(0).unwrap();
+        assert_eq!(flags.attributes, want_attrs);
+        assert_eq!(flags.impl_attributes, want_impl);
+        assert_eq!(flags.generic_container, None);
+        assert_eq!(flags.vtable_slot, Some(want_slot));
+        assert_eq!(flags.visibility(), Some("private"));
+        assert!(flags.is_static());
+        assert!(!flags.is_virtual() && !flags.is_abstract());
+        assert!(flags.is_constructor());
+        assert_eq!(dec.method_visibility_check().unwrap().private, 1);
     }
 
     #[test]

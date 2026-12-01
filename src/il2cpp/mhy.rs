@@ -264,6 +264,11 @@ impl MhyMetadata {
                 "parameter_names": named,
                 "method_return_types": typed,
                 "method_signatures": typed,
+                // `MethodAttributes` / `MethodImplAttributes` / vtable slot are
+                // plain `methodDef` lanes, no runtime table needed (design §0.19).
+                "method_visibility": true,
+                "method_flags": true,
+                "method_vtable_slots": true,
                 "parent_chain": typed,
                 "events": false,
                 "generic_arguments": false,

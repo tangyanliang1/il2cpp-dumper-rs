@@ -25,7 +25,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::Result;
-use crate::il2cpp::mhy_decode::{MhyDecoder, MhyTypeDef};
+use crate::il2cpp::mhy_decode::{MhyDecoder, MhyMethodFlags, MhyTypeDef};
 use crate::il2cpp::mhy_runtime::{ElfSegmentMap, MethodPointers};
 use crate::il2cpp::mhy_types::{resolve_parent, resolve_type_label, ParentRef, TypeTable};
 
@@ -151,6 +151,36 @@ fn write_header<W: Write>(
         props.properties, props.with_getter, props.with_setter, props.with_both,
         props.slot_out_of_range
     )?;
+    let access = input.decoder.method_visibility_check()?;
+    writeln!(
+        out,
+        "// access  : {} methods / public {} / private {} / protected {} / internal {}",
+        access.methods, access.public, access.private, access.protected, access.internal
+    )?;
+    writeln!(
+        out,
+        "//           protected-internal:{} private-protected:{} unset:{}",
+        access.protected_internal, access.private_protected, access.unset
+    )?;
+    writeln!(
+        out,
+        "//           static:{} virtual:{} abstract:{} ctors:{} slot_virtual_mismatch:{}",
+        access.static_methods, access.virtual_methods, access.abstract_methods,
+        access.constructors, access.slot_virtual_mismatch
+    )?;
+    writeln!(
+        out,
+        "// fields  : {} fields, but the fieldDef record (8 B: type + name) has no attribute",
+        input.decoder.field_count()
+    )?;
+    writeln!(
+        out,
+        "//           word, so every field line prints `public` — field visibility is NOT decoded"
+    )?;
+    writeln!(
+        out,
+        "//           (the method histogram above is; do not read the two the same way)."
+    )?;
     writeln!(out, "//")?;
     writeln!(
         out,
@@ -186,15 +216,27 @@ fn write_header<W: Write>(
     )?;
     writeln!(
         out,
-        "//             method indexes) and the property type taken from that accessor."
+        "//             method indexes) and the property type taken from that accessor;"
     )?;
     writeln!(
         out,
-        "// UNKNOWN   : attributes,"
+        "//             method visibility, static / virtual / abstract (methodDef +0x12"
     )?;
     writeln!(
         out,
-        "//             generic arguments, visibility, image/assembly. A generic-instantiation"
+        "//             MethodAttributes), impl attributes (+0x10) and the vtable slot (+0x16)."
+    )?;
+    writeln!(
+        out,
+        "// UNKNOWN   : attributes (custom attributes), method generic-container slot semantics"
+    )?;
+    writeln!(
+        out,
+        "//             beyond the index itself, generic arguments, image/assembly."
+    )?;
+    writeln!(
+        out,
+        "//             A generic-instantiation"
     )?;
     writeln!(
         out,
@@ -321,10 +363,12 @@ fn write_type<W: Write>(
             }
             None => "entry_va=none".to_string(),
         };
+        let flags = input.decoder.method_flags(g)?;
+        let decl = method_declaration(&flags);
         writeln!(
             out,
-            "    public {} {method_name}({}); // g={g}, {}, {entry_note}",
-            signature.return_type, signature.parameters, signature.note
+            "    {decl} {} {method_name}({}); // g={g}, {}, flags=0x{:04X}, {entry_note}",
+            signature.return_type, signature.parameters, signature.note, flags.attributes
         )?;
     }
 
@@ -414,9 +458,20 @@ fn write_property<W: Write>(
         (None, None) => "getter_slot=none setter_slot=none".to_string(),
     };
     let range_note = if in_range { "" } else { ", slot_out_of_range" };
+    // A property has no attribute word of its own (that lane decodes to 0 for
+    // all 113,585 records), so its visibility is the accessor's: the engine
+    // makes the getter at least as visible as the setter, so the getter wins.
+    let visibility = match getter_method.or(setter_method) {
+        Some(m) if in_range => input
+            .decoder
+            .method_flags(m)?
+            .visibility()
+            .unwrap_or("<unset-access>"),
+        _ => "<unset-access>",
+    };
     writeln!(
         out,
-        "    public {type_label_text} {name} {{ {accessors} }} // property_id={g}, attrs={}, {slot_note}{range_note}",
+        "    {visibility} {type_label_text} {name} {{ {accessors} }} // property_id={g}, attrs={}, {slot_note}{range_note}",
         prop.attrs
     )?;
     Ok(())
@@ -445,6 +500,27 @@ fn type_label(input: &DumpCsInput<'_>, type_index: u32) -> (String, String) {
         format!("/*{kind}*/ object")
     };
     (label, kind)
+}
+
+/// Access modifier + `static`/`virtual`/`abstract` for a `MethodAttributes`
+/// word. The attribute lane is real metadata (`methodDef +0x12`), so this is the
+/// dumping tool's own rendering of the engine's numbers — nothing is defaulted
+/// to `public`, and an unset access nibble stays explicit.
+fn method_declaration(flags: &MhyMethodFlags) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    match flags.visibility() {
+        Some(vis) => parts.push(vis),
+        None => parts.push("<unset-access>"),
+    }
+    if flags.is_static() {
+        parts.push("static");
+    }
+    if flags.is_abstract() {
+        parts.push("abstract");
+    } else if flags.is_virtual() {
+        parts.push("virtual");
+    }
+    parts.join(" ")
 }
 
 /// Rendered signature line pieces for one method id.
@@ -627,9 +703,11 @@ mod tests {
         // their real float parameters, and Slerp its three Vector3/float ones.
         assert!(text.contains("    public void .ctor(float x, float y, float z); // g=17852, params=3@22115"));
         assert!(text.contains("    public void .ctor(float x, float y); // g=17853, params=2@22118"));
-        assert!(text.contains("    public void .cctor(); // g=17854, params=0"));
+        // `.cctor` is private static in the metadata — the flags lane must not
+        // flatten it to `public`.
+        assert!(text.contains("    private static void .cctor(); // g=17854, params=0"));
         assert!(text.contains(
-            "    public UnityEngine.Vector3 Slerp(UnityEngine.Vector3 a, UnityEngine.Vector3 b, float t); // g=17855"
+            "    public static UnityEngine.Vector3 Slerp(UnityEngine.Vector3 a, UnityEngine.Vector3 b, float t); // g=17855"
         ));
         assert!(
             text.contains("// signs   : 715976 methods / 530105 parameters"),
@@ -685,8 +763,51 @@ mod tests {
             "every property must emit exactly one line"
         );
         assert!(
-            text.contains("// UNKNOWN   : attributes,"),
+            text.contains("// UNKNOWN   : attributes (custom attributes),"),
             "unknown header"
+        );
+        // Method attributes are real metadata: the header histogram and the
+        // per-method declarations must both carry them.
+        assert!(
+            text.contains(
+                "// access  : 715976 methods / public 459181 / private 159322 / \
+                 protected 63704 / internal 33712"
+            ),
+            "access header"
+        );
+        assert!(text.contains(
+            "//           static:85886 virtual:231844 abstract:8076 ctors:79881 \
+             slot_virtual_mismatch:0"
+        ));
+        for line in [
+            // private static .cctor and the Unity `INTERNAL_CALL_*` shims are
+            // exactly what the metadata says; nothing defaults to `public`.
+            "    private static void .cctor(); // g=17854, params=0, flags=0x1891",
+            "    public static UnityEngine.Vector3 Slerp(UnityEngine.Vector3 a, \
+             UnityEngine.Vector3 b, float t); // g=17855, params=3@22120, flags=0x0096",
+            "    private static void INTERNAL_CALL_Slerp(UnityEngine.Vector3 a, \
+             UnityEngine.Vector3 b, float t, UnityEngine.Vector3 value); \
+             // g=17856, params=4@22123, flags=0x0091",
+            "    public void .ctor(float x, float y); // g=17853, params=2@22118, flags=0x1886",
+        ] {
+            assert!(text.contains(line), "missing method line: {line}");
+        }
+        // Field visibility is genuinely absent from the 8-byte fieldDef record;
+        // the header must say so instead of letting `public` read as decoded.
+        assert!(text.contains(
+            "// fields  : 429772 fields, but the fieldDef record (8 B: type + name) has no attribute"
+        ));
+        assert!(text.contains(
+            "    protected virtual UnityEngine.Vector3 Compute(int windowPos); \
+             // g=71281, params=1@75701, flags=0x00C4"
+        ));
+        // A property's visibility comes from its accessor.
+        assert!(text.contains("    public UnityEngine.Vector3 normalized { get; }"));
+        assert!(!text.contains("    public <unresolved> "));
+        assert_eq!(
+            text.matches("    <unset-access>").count(),
+            0,
+            "every method and property must carry a real access modifier"
         );
         // No method may fall back to a placeholder return type: the lane covers
         // every record in this build.
