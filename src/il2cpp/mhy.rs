@@ -157,7 +157,12 @@ impl MhyMetadata {
     /// `level` gates the honest capability flags: `report` is the P0 layout
     /// report, `methods` is P1 (names + field layout), `full` additionally
     /// needs the P2 runtime tables.
-    pub fn report(&self, check: &FingerprintCheck, level: &str) -> serde_json::Value {
+    pub fn report(
+        &self,
+        check: &FingerprintCheck,
+        level: &str,
+        runtime: Option<&crate::il2cpp::mhy_runtime::MethodPointerStats>,
+    ) -> serde_json::Value {
         let named = level == "methods" || level == "full";
         let has_runtime = level == "full";
         let sections: Vec<serde_json::Value> = self
@@ -210,10 +215,22 @@ impl MhyMetadata {
             "pools": pools,
             "fingerprint_checks": check.checked,
             "warnings": self.warnings,
-            "runtime": {
-                "status": if has_runtime { "implemented_p2" } else { "not_implemented_p2" },
-                "method_pointers_total": serde_json::Value::Null,
-                "method_pointers_nonzero": serde_json::Value::Null,
+            "runtime": match runtime {
+                Some(stats) => {
+                    let mut value = stats.to_json();
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert(
+                            "status".into(),
+                            serde_json::json!("implemented_p2_snapshot"),
+                        );
+                    }
+                    value
+                }
+                None => serde_json::json!({
+                    "status": if has_runtime { "snapshot_missing" } else { "not_implemented_p2" },
+                    "method_pointers_total": serde_json::Value::Null,
+                    "method_pointers_nonzero": serde_json::Value::Null,
+                }),
             },
             "capabilities": {
                 "format_identification": true,
@@ -237,8 +254,9 @@ impl MhyMetadata {
         dir: &Path,
         check: &FingerprintCheck,
         level: &str,
+        runtime: Option<&crate::il2cpp::mhy_runtime::MethodPointerStats>,
     ) -> Result<PathBuf> {
-        let value = self.report(check, level);
+        let value = self.report(check, level, runtime);
         let text = serde_json::to_string_pretty(&value)
             .map_err(|e| Error::Other(format!("Cannot serialise MHY report: {e}")))?;
         let path = dir.join("metadata-report.json");
@@ -348,7 +366,7 @@ mod tests {
     fn report_carries_counts_and_capabilities() {
         let meta = MhyMetadata::new(fixture(), profile()).unwrap();
         let check = meta.profile.check_fingerprint(&meta.data, None);
-        let report = meta.report(&check, "report");
+        let report = meta.report(&check, "report", None);
         assert_eq!(report["format"], "mhy");
         assert_eq!(report["payload_base"], 16);
         assert_eq!(report["type_defs"], 2);

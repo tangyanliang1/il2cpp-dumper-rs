@@ -7,6 +7,7 @@ pub mod metadata;
 pub mod mhy;
 pub mod mhy_decode;
 pub mod mhy_profile;
+pub mod mhy_runtime;
 pub mod structures;
 
 pub use base::{

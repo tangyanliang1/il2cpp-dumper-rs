@@ -66,6 +66,28 @@ pub struct MhyFingerprint {
     pub arch: Option<String>,
 }
 
+/// Runtime tables of this build (P2).
+///
+/// Every address is optional on purpose: on the current Android build the flat
+/// `methodPointers[]` is *not* in the on-disk `.so` (see the design doc §2.2),
+/// so `method_pointers_va` stays `None` and the mapping is supplied by a
+/// separately captured snapshot whose count/SHA-256 are pinned here.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MhyRuntime {
+    /// Number of entries in the flat table (= `sections.method_defs.count`).
+    pub method_pointers_count: Option<u64>,
+    /// Link-time VA of the table inside the binary, when it is known to be on
+    /// disk. `None` for the current build.
+    pub method_pointers_va: Option<u64>,
+    /// SHA-256 of the `u64` snapshot file (715,976 × 8 bytes), if one is used.
+    pub method_pointers_snapshot_sha256: Option<String>,
+    /// How the snapshot values are to be read: `link_time_va` (this build) or
+    /// `runtime_va_with_bias` (needs a bias subtraction, not supported yet).
+    pub snapshot_value_kind: Option<String>,
+    /// Where the snapshot came from (device, date, method).
+    pub provenance: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct MhyProfile {
     #[serde(default)]
@@ -82,6 +104,8 @@ pub struct MhyProfile {
     pub sections: BTreeMap<String, MhyStridedSection>,
     #[serde(default)]
     pub pools: BTreeMap<String, MhyPool>,
+    #[serde(default)]
+    pub runtime: Option<MhyRuntime>,
     #[serde(default)]
     pub provenance: Option<serde_json::Value>,
     #[serde(default)]

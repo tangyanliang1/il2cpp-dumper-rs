@@ -21,6 +21,7 @@ use il2cpp_dumper::il2cpp::metadata::{Metadata, MetadataVariant};
 use il2cpp_dumper::il2cpp::mhy::{self, MhyMetadata};
 use il2cpp_dumper::il2cpp::mhy_decode::MhyDecoder;
 use il2cpp_dumper::il2cpp::mhy_profile::MhyProfile;
+use il2cpp_dumper::il2cpp::mhy_runtime;
 use il2cpp_dumper::utils::sha256_hex;
 use std::io::{BufWriter, Write};
 use il2cpp_dumper::output::decompiler::Il2CppDecompiler;
@@ -136,10 +137,20 @@ struct Cli {
     /// from and is never reused silently for another build.
     #[arg(long = "mhy-profile", value_name = "FILE", help_heading = "Container")]
     mhy_profile: Option<String>,
-    /// MHY output level. Only `report` (P0: fingerprint + section table) is
-    /// implemented today.
+    /// MHY output level: `report` (P0), `methods` (P1), `full` (P1 + P2 method
+    /// map from a runtime snapshot).
     #[arg(long = "mhy-output-level", value_name = "LEVEL", help_heading = "Output")]
     mhy_output_level: Option<String>,
+    /// Runtime snapshot of the flat `methodPointers[]`: 715,976 little-endian
+    /// `u64` values, global method index → link-time code VA (bias already
+    /// subtracted). Required for `--mhy-output-level full`, because this
+    /// build's on-disk `.so` does not carry the table.
+    #[arg(
+        long = "mhy-method-pointers",
+        value_name = "FILE",
+        help_heading = "Container"
+    )]
+    mhy_method_pointers: Option<String>,
     /// Print the metadata/binary sample fingerprint (SHA-256, sizes, ELF build
     /// id, arch) and exit. Use it to bootstrap a new MHY profile.
     #[arg(long = "mhy-print-fingerprint", help_heading = "Container")]
@@ -375,6 +386,7 @@ fn run_mhy_stage(
     metadata_path: &str,
     profile_path: &std::path::Path,
     level: &str,
+    method_pointers_path: Option<&std::path::Path>,
 ) -> Result<()> {
     println!();
     println!(
@@ -434,26 +446,86 @@ fn run_mhy_stage(
         style("─── Output Generation ─────────────────").dim()
     );
     println!();
-    let report_path = meta.write_report(std::path::Path::new(output_dir), &check, level)?;
+
+    // P2: load and validate the method-pointer snapshot before writing the
+    // report, so the report can carry its stats instead of `null`.
+    let mut method_pointers: Option<mhy_runtime::MethodPointers> = None;
+    let mut elfs: Option<mhy_runtime::ElfSegmentMap> = None;
+    if level == "full" {
+        let path = method_pointers_path.expect("full level requires a snapshot path");
+        let sp = spinner("Loading method-pointer snapshot...");
+        let map = mhy_runtime::ElfSegmentMap::from_elf64(binary_bytes)?;
+        let expected_count = meta
+            .count("method_defs")
+            .ok_or_else(|| {
+                il2cpp_dumper::error::Error::InvalidMetadata(
+                    "MHY profile declares no method_defs count; cannot size the snapshot".into(),
+                )
+            })?;
+        let expected_sha = meta
+            .profile
+            .runtime
+            .as_ref()
+            .and_then(|r| r.method_pointers_snapshot_sha256.clone());
+        let mp = mhy_runtime::MethodPointers::load(path, expected_count, expected_sha.as_deref(), &map)?;
+        sp.finish_and_clear();
+        print_success(&format!(
+            "Method pointers: {} entries, {} non-zero ({:.2}%), {} executable, {} unique",
+            mp.stats.total,
+            mp.stats.nonzero,
+            mp.stats.executable_ratio * 100.0,
+            mp.stats.executable,
+            mp.stats.unique
+        ));
+        for warning in &meta.warnings {
+            let _ = warning;
+        }
+        method_pointers = Some(mp);
+        elfs = Some(map);
+    }
+
+    let report_path = meta.write_report(
+        std::path::Path::new(output_dir),
+        &check,
+        level,
+        method_pointers.as_ref().map(|mp| &mp.stats),
+    )?;
     print_success(&format!(
         "Report written: {}",
         style(report_path.display().to_string()).white().bold()
     ));
 
-    if level == "methods" {
-        run_mhy_methods(&meta, std::path::Path::new(output_dir))?;
-    } else {
-        print_warn(
-            "P0 only: type/method/field names, field layout and runtime method pointers are \
-             not decoded yet (use --mhy-output-level methods for P1 names).",
-        );
+    match level {
+        "methods" => {
+            run_mhy_methods(&meta, std::path::Path::new(output_dir), None, None)?;
+        }
+        "full" => {
+            run_mhy_methods(
+                &meta,
+                std::path::Path::new(output_dir),
+                method_pointers.as_ref(),
+                elfs.as_ref(),
+            )?;
+        }
+        _ => {
+            print_warn(
+                "P0 only: type/method/field names, field layout and runtime method pointers are \
+                 not decoded yet (use --mhy-output-level methods for P1 names).",
+            );
+        }
     }
     println!();
     Ok(())
 }
 
 /// P1 outputs: type-index.tsv, method-index.tsv, field-index.tsv.
-fn run_mhy_methods(meta: &MhyMetadata, dir: &std::path::Path) -> Result<()> {
+/// With a P2 snapshot it also writes method-map.csv.
+fn run_mhy_methods(
+    meta: &MhyMetadata,
+    dir: &std::path::Path,
+    method_pointers: Option<&mhy_runtime::MethodPointers>,
+    elfs: Option<&mhy_runtime::ElfSegmentMap>,
+) -> Result<()> {
     let decoder = MhyDecoder::new(meta);
 
     let sp = spinner("Decoding typeDefs...");
@@ -558,7 +630,6 @@ fn run_mhy_methods(meta: &MhyMetadata, dir: &std::path::Path) -> Result<()> {
         method_name_failures
     ));
 
-    let sp = spinner("Decoding fields and layout...");
     let field_path = dir.join("field-index.tsv");
     let mut field_rows = 0u64;
     let mut field_name_failures = 0u64;
@@ -609,7 +680,82 @@ fn run_mhy_methods(meta: &MhyMetadata, dir: &std::path::Path) -> Result<()> {
          live-object offsets after inheritance expansion, and type_index needs the runtime \
          Il2CppType table (P2) to become a type name.",
     );
+
+    if let (Some(mp), Some(elf_map)) = (method_pointers, elfs) {
+        let sp = spinner("Writing method map...");
+        let map_path = dir.join("method-map.csv");
+        let mut rows = 0u64;
+        let mut without_offset = 0u64;
+        {
+            let mut out = BufWriter::new(fs::File::create(&map_path)?);
+            writeln!(
+                out,
+                "global_method_id,type_def,type_name,method_name,entry_va,entry_file_offset,entry_kind,confidence"
+            )?;
+            for m in 0..method_count as u32 {
+                let va = mp.entries[m as usize];
+                if va == 0 {
+                    continue; // no static entry point: never invent one
+                }
+                let Some(file_offset) = elf_map.file_offset(va) else {
+                    without_offset += 1;
+                    continue;
+                };
+                let owner = owners[m as usize];
+                let type_name = if owner == u32::MAX {
+                    String::new()
+                } else {
+                    types
+                        .get(owner as usize)
+                        .map(|def| def.display_name())
+                        .unwrap_or_default()
+                };
+                let method_name = decoder.method_name(m)?.unwrap_or_default();
+                writeln!(
+                    out,
+                    "{},{},{},{},0x{:X},0x{:X},{},{}",
+                    m,
+                    if owner == u32::MAX {
+                        "-".to_string()
+                    } else {
+                        owner.to_string()
+                    },
+                    csv_field(&type_name),
+                    csv_field(&method_name),
+                    va,
+                    file_offset,
+                    "mhy_flat_method_pointers_snapshot",
+                    "0.99",
+                )?;
+                rows += 1;
+            }
+        }
+        sp.finish_and_clear();
+        print_success(&format!(
+            "Method map: {} ({} rows, {} without file offset)",
+            style(map_path.display().to_string()).white().bold(),
+            rows,
+            without_offset
+        ));
+        print_warn(
+            "entry_va is a link-time code address from a runtime snapshot, not proof of a safe \
+             call: cold MethodInfo/invoker/klass are still unassembled (safe_invocation=false).",
+        );
+    }
     Ok(())
+}
+
+/// Minimal CSV cell quoting: identifiers can contain commas/quotes in
+/// obfuscated builds, and a broken column would silently corrupt the map.
+fn csv_field(value: &str) -> String {
+    if value
+        .chars()
+        .any(|c| c == ',' || c == '"' || c == '\n' || c == '\r')
+    {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
 }
 
 /// TSV/CSV cell sanitiser: identifiers in this sample include obfuscated names
@@ -2172,12 +2318,21 @@ fn run() -> Result<()> {
             )
         })?;
         let level = cli.mhy_output_level.as_deref().unwrap_or("report");
-        if level != "report" && level != "methods" {
+        if level != "report" && level != "methods" && level != "full" {
             return Err(il2cpp_dumper::error::Error::Other(format!(
-                "--mhy-output-level {level} is not implemented yet: 'report' (P0 fingerprint + \
-                 section table) and 'methods' (P1 type/method/field names + field layout) exist. \
-                 'full' additionally needs the P2 runtime method pointers."
+                "--mhy-output-level {level} is not implemented: use 'report' (P0 fingerprint + \
+                 section table), 'methods' (P1 type/method/field names + field layout), or 'full' \
+                 (methods + P2 method-map.csv from --mhy-method-pointers). dump.cs / DummyDll are \
+                 not produced at any level yet."
             )));
+        }
+        if level == "full" && cli.mhy_method_pointers.is_none() {
+            return Err(il2cpp_dumper::error::Error::InvalidMetadata(
+                "--mhy-output-level full needs --mhy-method-pointers FILE: the flat \
+                 methodPointers[] table is not present in this on-disk .so (design doc §2.2), so \
+                 a runtime snapshot (u64 per global method id, link-time VAs) is required."
+                    .into(),
+            ));
         }
         run_mhy_stage(
             &output_dir,
@@ -2187,6 +2342,7 @@ fn run() -> Result<()> {
             &metadata_path,
             std::path::Path::new(profile_path),
             level,
+            cli.mhy_method_pointers.as_deref().map(std::path::Path::new),
         )?;
         return Ok(());
     }
