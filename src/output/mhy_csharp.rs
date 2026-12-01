@@ -247,16 +247,29 @@ fn write_header<W: Write>(
     )?;
     writeln!(
         out,
+        "// types   : {} typeDefs; the +0x3E lane decodes (raw-21328) to 35 tag values",
+        input.decoder.type_count()
+    )?;
+    writeln!(
+        out,
+        "//           (0xC00, 0xC40, 0xD00 ...); System.Object and System.String share one,"
+    )?;
+    writeln!(
+        out,
+        "//           so class/struct lines print `public` as a placeholder, not metadata."
+    )?;
+    writeln!(
+        out,
         "// fields  : {} fields, but the fieldDef record (8 B: type + name) has no attribute",
         input.decoder.field_count()
     )?;
     writeln!(
         out,
-        "//           word, so every field line prints `public` — field visibility is NOT decoded"
+        "//           word, so every field line prints `public` too — field visibility is"
     )?;
     writeln!(
         out,
-        "//           (the method histogram above is; do not read the two the same way)."
+        "//           NOT decoded (the method histogram above is; do not read them alike)."
     )?;
     writeln!(out, "//")?;
     writeln!(
@@ -1134,8 +1147,12 @@ mod tests {
             "    // nested <public_key_token>e__FixedBuffer  // typeDef=19"
         ));
         assert!(text.contains("    // nested <>c  // typeDef=35"));
-        // Field visibility is genuinely absent from the 8-byte fieldDef record;
-        // the header must say so instead of letting `public` read as decoded.
+        // Type and field visibility are absent: the typeDef +0x3E lane collapses
+        // to a 35-value tag, and the 8-byte fieldDef has no attribute word. The
+        // header must say so instead of letting `public` read as decoded.
+        assert!(text.contains(
+            "// types   : 86629 typeDefs; the +0x3E lane decodes (raw-21328) to 35 tag values"
+        ));
         assert!(text.contains(
             "// fields  : 429772 fields, but the fieldDef record (8 B: type + name) has no attribute"
         ));
