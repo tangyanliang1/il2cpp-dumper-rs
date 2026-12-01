@@ -257,7 +257,7 @@ impl MhyMetadata {
                 "interface_slot_owners": false,
                 "property_accessors": false,
                 "parameter_names": false,
-                "parent_chain": false,
+                "parent_chain": typed,
                 "events": false,
                 "generic_arguments": false,
                 "safe_invocation": false,
@@ -389,6 +389,9 @@ mod tests {
         let report = meta.report(&check, "report", None, None);
         assert_eq!(report["format"], "mhy");
         assert_eq!(report["capabilities"]["field_type_names"], false);
+        // Parent resolution goes through the same `Il2CppType[]` array: without
+        // it the chain stays unclaimed.
+        assert_eq!(report["capabilities"]["parent_chain"], false);
         assert_eq!(report["il2cpp_type_table"]["status"], "not_loaded");
         assert_eq!(report["payload_base"], 16);
         assert_eq!(report["type_defs"], 2);

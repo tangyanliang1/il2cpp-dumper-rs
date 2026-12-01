@@ -39,6 +39,9 @@ const TD_IFACES_START_SUB: u16 = 7_787; // (u16[+0x30] - this) & 0xFFFF
 const TD_IFACES_COUNT_ADD: u8 = 87; // (u8[+0x43] + this) & 0xFF
 const TD_IFACE_OFF_START_SUB: u16 = 12_604; // (u16[+0x32] - this) & 0xFFFF
 const TD_IFACE_OFF_COUNT_SUB: u8 = 116; // (u8[+0x42] - this) & 0xFF
+/// `u32[+0x28]`: parent `Il2CppType` index when it is not this sentinel.
+const TD_PARENT_TOKEN_SENTINEL: u32 = 0xD79B_C921;
+const TD_PARENT_XOR: u32 = 0x2864_36DE; // parent_type_index = token ^ this
 
 // --- methodDef (26-byte record) -------------------------------------------
 const MD_NAME_XOR: u32 = 0x034A_8B14;
@@ -86,6 +89,11 @@ pub struct MhyTypeDef {
     pub interfaces_count: u32,
     pub interface_offsets_start: u32,
     pub interface_offsets_count: u32,
+    /// Parent `Il2CppType` index, unmasked; `None` when the record holds the
+    /// no-parent sentinel (interface, `<Module>`, `System.Object`). Turning that
+    /// index into a typeDef needs the `Il2CppType[]` array — see
+    /// `mhy_types::resolve_parent`.
+    pub parent_type_index: Option<u32>,
 }
 
 impl MhyTypeDef {
@@ -306,6 +314,10 @@ impl<'a> MhyDecoder<'a> {
             .wrapping_sub(TD_IFACE_OFF_COUNT_SUB as u32)
             & 0xFF;
 
+        let parent_token = self.rec_u32("type_defs", rec, 0x28)?;
+        let parent_type_index = (parent_token != TD_PARENT_TOKEN_SENTINEL)
+            .then_some(parent_token ^ TD_PARENT_XOR);
+
         Ok(MhyTypeDef {
             index: t,
             name: self.string_from_token(name_index),
@@ -320,6 +332,7 @@ impl<'a> MhyDecoder<'a> {
             interfaces_count,
             interface_offsets_start,
             interface_offsets_count,
+            parent_type_index,
         })
     }
 

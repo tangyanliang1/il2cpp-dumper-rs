@@ -26,6 +26,34 @@
 //! and the two independent anchors resolve — `Vector3.x` / `Vector3.kEpsilon`
 //! are `float` (kind 0x0C) and `Vector3.leftVector` is VALUETYPE with
 //! `data = 2323` (`UnityEngine.Vector3`).
+//!
+//! ## The enum is one step ahead of upstream from 0x1C on
+//!
+//! Upstream `Il2CppTypeEnum` puts OBJECT at 0x1B, SZARRAY at 0x1C and MVAR at
+//! 0x1D. This image does not:
+//!
+//! | kind | records | `data` | reading |
+//! |---|---|---|---|
+//! | 0x1A | 0 | — | unused |
+//! | 0x1B | 0 | — | unused |
+//! | 0x1C | 18 | **all 366** = `System.Object` | the object reference |
+//! | 0x1D | 9,352 | all 0 | the link-less array kind |
+//! | 0x1E | 3,208 | 3,207 non-zero | generic-parameter index |
+//!
+//! `generic_parameters` resolves `data` of 0x1E to `T1` / `TValue` / `TKey`, and
+//! every 0x1C record names the same typeDef (`System.Object`) with different attrs —
+//! so OBJECT/SZARRAY/MVAR sit at 0x1C/0x1D/0x1E here. `kind_name` spells that out
+//! instead of copying the upstream table.
+//!
+//! ## Parent chain
+//!
+//! A typeDef's parent is `u32[+0x28]` (sentinel `0xD79BC921`, else
+//! `index = token ^ 0x286436DE`), and the `Il2CppType` record at that index
+//! resolves it: CLASS/VALUETYPE/OBJECT `data` is the parent's typeDef index,
+//! GENERICINST (1,542 typeDefs) keeps no usable link, and 1,624 typeDefs record
+//! no parent at all. Cross-checked against the live class pool: 83,463 of 83,463
+//! comparable pairs match (`parents.tsv`, 0 mismatches); see
+//! `genshin_env/analysis/metadata/README.md` §3.12.
 
 use crate::error::{Error, Result};
 use crate::il2cpp::mhy_runtime::ElfSegmentMap;
@@ -42,7 +70,9 @@ pub struct Il2CppTypeRecord {
     pub pinned: bool,
 }
 
-/// `Il2CppType::type` values used by the metadata (upstream `Il2CppTypeEnum`).
+/// `Il2CppType::type` values used by the metadata, **as this image numbers
+/// them**: OBJECT / SZARRAY / MVAR are 0x1C / 0x1D / 0x1E and 0x1A / 0x1B never
+/// occur (see the module docs for the per-kind evidence).
 pub fn kind_name(kind: u8) -> &'static str {
     match kind {
         0x01 => "void",
@@ -71,9 +101,9 @@ pub fn kind_name(kind: u8) -> &'static str {
         0x19 => "uintptr",
         0x1a => "fnptr",
         0x1b => "object",
-        0x1c => "szarray",
-        0x1d => "mvar",
-        0x1e => "cmod_reqd",
+        0x1c => "object",
+        0x1d => "szarray",
+        0x1e => "mvar",
         0x1f => "cmod_opt",
         0x20 => "internal",
         0x21 => "modifier",
@@ -98,10 +128,13 @@ impl Il2CppTypeRecord {
         }
     }
 
-    /// Only CLASS and VALUETYPE keep a typeDef index in `data` on this build.
+    /// CLASS / VALUETYPE / OBJECT records keep a typeDef index in `data` on this
+    /// build. The object slot is 0x1C here; all 18 such records carry
+    /// `data = 366` (`System.Object`) and 28,685 typeDefs name one of them as
+    /// their parent, so they belong to the class family just like 0x11 / 0x12.
     pub fn type_def_index(&self) -> Option<u32> {
         match self.kind {
-            0x11 | 0x12 => Some(self.data as u32),
+            0x11 | 0x12 | 0x1c => Some(self.data as u32),
             _ => None,
         }
     }
@@ -156,6 +189,43 @@ pub fn resolve_type_label(
         .map(|def| def.display_name())
         .unwrap_or_default();
     (kind, name)
+}
+
+/// How a typeDef's parent resolves through the `Il2CppType[]` array.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParentRef {
+    /// The record holds the no-parent sentinel (interface, `<Module>`,
+    /// `System.Object`).
+    None,
+    /// Parent is this typeDef.
+    TypeDef(u32),
+    /// Parent is a generic instantiation. Its `data` is not a typeDef index on
+    /// this build (design doc §0.11.2), so only the type index is reported.
+    GenericInst(u32),
+    /// Record missing, or of a kind that carries no typeDef link.
+    Unresolved(u32),
+}
+
+/// Resolve `parent_type_index` (from `MhyTypeDef::parent_type_index`) to a
+/// typeDef index or an explicit placeholder.
+pub fn resolve_parent(
+    table: &TypeTable,
+    type_defs: &[crate::il2cpp::mhy_decode::MhyTypeDef],
+    parent_type_index: Option<u32>,
+) -> ParentRef {
+    let Some(index) = parent_type_index else {
+        return ParentRef::None;
+    };
+    let Some(rec) = table.get(u64::from(index)) else {
+        return ParentRef::Unresolved(index);
+    };
+    if rec.kind == 0x15 {
+        return ParentRef::GenericInst(index);
+    }
+    match rec.type_def_index() {
+        Some(td) if (td as usize) < type_defs.len() => ParentRef::TypeDef(td),
+        _ => ParentRef::Unresolved(index),
+    }
 }
 
 /// The flat `Il2CppType[]` array of one image.
@@ -389,6 +459,70 @@ mod tests {
         assert_eq!(
             generic_parameter_name(&decoder, 420).as_deref(),
             Some("TKey")
+        );
+    }
+
+    #[test]
+    fn resolves_parent_through_kind_and_typedef_index() {
+        use crate::il2cpp::mhy_decode::MhyTypeDef;
+
+        fn type_defs(n: usize) -> Vec<MhyTypeDef> {
+            (0..n)
+                .map(|i| MhyTypeDef {
+                    index: i as u32,
+                    name: None,
+                    namespace: None,
+                    field_start: None,
+                    field_count: 0,
+                    method_start: 0,
+                    method_count: 0,
+                    property_start: None,
+                    property_count: 0,
+                    interfaces_start: 0,
+                    interfaces_count: 0,
+                    interface_offsets_start: 0,
+                    interface_offsets_count: 0,
+                    parent_type_index: None,
+                })
+                .collect()
+        }
+
+        // [0] CLASS -> typeDef 4, [1] GENERICINST, [2] OBJECT -> typeDef 6,
+        // [3] float (no link), [4] CLASS -> typeDef 99 (past the table).
+        let mut elf = fake_elf(&[(0, 0, 0x1000, 6)]);
+        elf.resize(0x1000, 0);
+        let off = 0x100;
+        for (i, (data, kind)) in [
+            (4u64, 0x12u8),
+            (3, 0x15),
+            (6, 0x1c),
+            (0, 0x0c),
+            (99, 0x12),
+        ]
+        .iter()
+        .enumerate()
+        {
+            elf[off + i * 16..off + i * 16 + 16].copy_from_slice(&record(*data, *kind));
+        }
+        let map = ElfSegmentMap::from_elf64(&elf).unwrap();
+        let table = TypeTable::load(&elf, &map, off as u64, 5, 100).unwrap();
+        let defs = type_defs(7);
+
+        assert_eq!(resolve_parent(&table, &defs, None), ParentRef::None);
+        assert_eq!(resolve_parent(&table, &defs, Some(0)), ParentRef::TypeDef(4));
+        // The object slot (0x1C) is class-family too: its data is a typeDef index.
+        assert_eq!(resolve_parent(&table, &defs, Some(2)), ParentRef::TypeDef(6));
+        assert_eq!(resolve_parent(&table, &defs, Some(1)), ParentRef::GenericInst(1));
+        // A primitive record carries no parent link; a missing record is not a
+        // parent either.
+        assert_eq!(resolve_parent(&table, &defs, Some(3)), ParentRef::Unresolved(3));
+        assert_eq!(resolve_parent(&table, &defs, Some(9)), ParentRef::Unresolved(9));
+        // A typeDef index past the metadata is reported, not silently clamped.
+        let short = type_defs(3);
+        assert_eq!(resolve_parent(&table, &short, Some(0)), ParentRef::Unresolved(0));
+        assert_eq!(
+            resolve_parent(&table, &short, Some(4)),
+            ParentRef::Unresolved(4)
         );
     }
 

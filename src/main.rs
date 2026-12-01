@@ -167,8 +167,9 @@ struct Cli {
     mhy_method_pointers_bias: Option<u64>,
     /// Also write a `dump.cs` skeleton for the MHY backend. It contains only the
     /// facts this build exposes (names, per-type field offsets/static flags, field
-    /// types where resolvable, method entry VAs); inheritance, signatures and
-    /// accessors stay marked `<unresolved>` because their lanes are undecoded.
+    /// types where resolvable, parent type, method entry VAs). Method signatures,
+    /// accessors, attributes and visibility stay marked `<unresolved>` because
+    /// their lanes are undecoded.
     #[arg(long = "mhy-dump-cs", help_heading = "Output")]
     mhy_dump_cs: bool,
     /// Print the metadata/binary sample fingerprint (SHA-256, sizes, ELF build
@@ -612,16 +613,20 @@ fn run_mhy_stage(
             sp.finish_and_clear();
             let mut class = 0u64;
             let mut value = 0u64;
+            let mut object = 0u64;
             for (_, rec) in table.iter() {
                 match rec.kind {
                     0x12 => class += 1,
                     0x11 => value += 1,
+                    // OBJECT (0x1C here) also carries a typeDef index, so the
+                    // parent chain and field types resolve through it.
+                    0x1c => object += 1,
                     _ => {}
                 }
             }
             print_success(&format!(
-                "Type table (static): {count} records at {va:#X}, {class} class / {value} valuetype \
-                 (only kinds with a typeDef index are resolvable)"
+                "Type table (static): {count} records at {va:#X}, {class} class / {value} valuetype / \
+                 {object} object (class, valuetype and object records carry a typeDef index)"
             ));
             type_table = Some(table);
         }
@@ -874,9 +879,9 @@ fn run_mhy_methods(
     ));
     print_warn(
         "Field offsets are per-type metadata layout (offset_kind=mhy_type_local): they are not \
-         live-object offsets after inheritance expansion. field_type resolves only CLASS and \
-         VALUETYPE records (plus the primitive kinds); genericinst / ptr / szarray / var keep \
-         their kind but no name, because those records store no usable link in the image.",
+         live-object offsets after inheritance expansion. field_type resolves CLASS, VALUETYPE \
+         and OBJECT records (plus primitives and generic parameters); genericinst / ptr / szarray \
+         keep their kind but no name, because those records store no usable link in the image.",
     );
 
     // ---- property-index.tsv -------------------------------------------------
@@ -1073,9 +1078,10 @@ fn run_mhy_methods(
             style(path.display().to_string()).white().bold()
         ));
         print_warn(
-            "dump.cs is a skeleton: inheritance, method signatures and property accessors are \
-             marked unresolved; field offsets are per-type metadata layout, not live-object \
-             offsets. It is not intended to compile.",
+            "dump.cs is a skeleton: the parent type is decoded for most typeDefs (generic \
+             parents stay <genericinst>), but method signatures, property accessors, attributes \
+             and visibility are still marked unresolved, and field offsets are per-type metadata \
+             layout, not live-object offsets. It is not intended to compile.",
         );
     }
     Ok(())
