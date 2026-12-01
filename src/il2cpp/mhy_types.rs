@@ -127,6 +127,37 @@ pub fn generic_parameter_name(
     decoder.string_from_token(token)
 }
 
+/// Human-readable type label for a field/parameter `type_index`.
+///
+/// Returns `(kind, name)`. The name is empty unless the record actually carries
+/// a resolvable type: CLASS/VALUETYPE keep a typeDef index, VAR/MVAR keep a
+/// generic-parameter index, primitives are named by their kind. PTR/ARRAY/
+/// SZARRAY/GENERICINST report the kind and an empty name — their `data` holds no
+/// usable link in this image (see the design doc §0.11.2), so no name is invented.
+pub fn resolve_type_label(
+    table: &TypeTable,
+    decoder: &crate::il2cpp::mhy_decode::MhyDecoder<'_>,
+    type_defs: &[crate::il2cpp::mhy_decode::MhyTypeDef],
+    type_index: u32,
+) -> (String, String) {
+    let Some(rec) = table.get(u64::from(type_index)) else {
+        return ("out_of_range".to_string(), String::new());
+    };
+    let kind = kind_name(rec.kind).to_string();
+    if matches!(rec.kind, 0x13 | 0x1e) {
+        let name = generic_parameter_name(decoder, rec.data as u32).unwrap_or_default();
+        return (kind, name);
+    }
+    let Some(td) = rec.type_def_index() else {
+        return (kind, String::new());
+    };
+    let name = type_defs
+        .get(td as usize)
+        .map(|def| def.display_name())
+        .unwrap_or_default();
+    (kind, name)
+}
+
 /// The flat `Il2CppType[]` array of one image.
 pub struct TypeTable {
     records: Vec<Il2CppTypeRecord>,

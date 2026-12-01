@@ -165,6 +165,12 @@ struct Cli {
         help_heading = "Container"
     )]
     mhy_method_pointers_bias: Option<u64>,
+    /// Also write a `dump.cs` skeleton for the MHY backend. It contains only the
+    /// facts this build exposes (names, per-type field offsets/static flags, field
+    /// types where resolvable, method entry VAs); inheritance, signatures and
+    /// accessors stay marked `<unresolved>` because their lanes are undecoded.
+    #[arg(long = "mhy-dump-cs", help_heading = "Output")]
+    mhy_dump_cs: bool,
     /// Print the metadata/binary sample fingerprint (SHA-256, sizes, ELF build
     /// id, arch) and exit. Use it to bootstrap a new MHY profile.
     #[arg(long = "mhy-print-fingerprint", help_heading = "Container")]
@@ -402,6 +408,7 @@ fn run_mhy_stage(
     level: &str,
     method_pointers_path: Option<&std::path::Path>,
     method_pointers_bias: Option<u64>,
+    dump_cs: bool,
 ) -> Result<()> {
     println!();
     println!(
@@ -640,7 +647,7 @@ fn run_mhy_stage(
 
     match level {
         "methods" => {
-            run_mhy_methods(&meta, std::path::Path::new(output_dir), None, None, None)?;
+            run_mhy_methods(&meta, std::path::Path::new(output_dir), None, None, None, false)?;
         }
         "full" => {
             run_mhy_methods(
@@ -649,6 +656,7 @@ fn run_mhy_stage(
                 method_pointers.as_ref(),
                 elfs.as_ref(),
                 type_table.as_ref(),
+                dump_cs,
             )?;
         }
         _ => {
@@ -674,29 +682,7 @@ fn resolve_field_type(
     types: &[il2cpp_dumper::il2cpp::mhy_decode::MhyTypeDef],
     type_index: u32,
 ) -> (String, String) {
-    let Some(rec) = table.get(u64::from(type_index)) else {
-        return ("out_of_range".to_string(), String::new());
-    };
-    let kind = mhy_types::kind_name(rec.kind).to_string();
-    // A generic parameter carries its own name (`VAR` / `MVAR`).
-    if matches!(rec.kind, 0x13 | 0x1e) {
-        if let Some(name) = mhy_types::generic_parameter_name(decoder, rec.data as u32) {
-            return (kind, name);
-        }
-        return (kind, String::new());
-    }
-    // Only CLASS / VALUETYPE keep a typeDef index in `data`. A GENERICINST record
-    // does NOT index the 12-byte generic-instance section (verified: `List`1`,
-    // `Func`1` and `Lazy`1` never appear in the records its `data` points at), so
-    // it reports the kind only rather than guessing a definition name.
-    let Some(td) = rec.type_def_index() else {
-        return (kind, String::new());
-    };
-    let name = types
-        .get(td as usize)
-        .map(|def| def.display_name())
-        .unwrap_or_default();
-    (kind, name)
+    mhy_types::resolve_type_label(table, decoder, types, type_index)
 }
 
 fn run_mhy_methods(
@@ -705,6 +691,7 @@ fn run_mhy_methods(
     method_pointers: Option<&mhy_runtime::MethodPointers>,
     elfs: Option<&mhy_runtime::ElfSegmentMap>,
     type_table: Option<&mhy_types::TypeTable>,
+    dump_cs: bool,
 ) -> Result<()> {
     let decoder = MhyDecoder::new(meta);
 
@@ -1062,6 +1049,33 @@ fn run_mhy_methods(
             "entry_va is a link-time code address read from the binary's relocation-backed \
              methodPointers[] (or from a runtime snapshot), not proof of a safe call: cold \
              MethodInfo/invoker/klass are still unassembled (safe_invocation=false).",
+        );
+    }
+
+    if dump_cs {
+        let sp = spinner("Writing dump.cs skeleton...");
+        let binary_sha = meta.profile.fingerprint.binary_sha256.clone().unwrap_or_default();
+        let path = il2cpp_dumper::output::mhy_csharp::write(
+            dir,
+            &il2cpp_dumper::output::mhy_csharp::DumpCsInput {
+                types: &types,
+                decoder: &decoder,
+                type_table,
+                method_pointers,
+                elfs,
+                profile_name: &meta.profile.name,
+                binary_sha256: &binary_sha,
+            },
+        )?;
+        sp.finish_and_clear();
+        print_success(&format!(
+            "dump.cs skeleton: {}",
+            style(path.display().to_string()).white().bold()
+        ));
+        print_warn(
+            "dump.cs is a skeleton: inheritance, method signatures and property accessors are \
+             marked unresolved; field offsets are per-type metadata layout, not live-object \
+             offsets. It is not intended to compile.",
         );
     }
     Ok(())
@@ -2693,6 +2707,7 @@ fn run() -> Result<()> {
             level,
             cli.mhy_method_pointers.as_deref().map(std::path::Path::new),
             cli.mhy_method_pointers_bias,
+            cli.mhy_dump_cs,
         )?;
         return Ok(());
     }

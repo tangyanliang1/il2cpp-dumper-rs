@@ -16,6 +16,7 @@ pub mod dummy_assembly_generator;
 pub mod embedded_scripts;
 pub mod generics;
 pub mod header_constants;
+pub mod mhy_csharp;
 pub mod name_mangler;
 pub mod pseudo_c;
 pub mod script_json;
