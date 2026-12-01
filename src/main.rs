@@ -1079,7 +1079,7 @@ fn run_mhy_methods(
         ));
         print_warn(
             "dump.cs is a skeleton: parent type, method signature, parameter names, \
-             property accessors and the property type are decoded, but attributes, \
+             implemented interfaces, property accessors and the property type are decoded, but attributes, \
              visibility, image/assembly and generic arguments are still marked unresolved, \
              and field offsets are per-type metadata layout, not live-object offsets. \
              It is not intended to compile.",

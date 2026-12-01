@@ -183,6 +183,24 @@ pub struct PropertyAccessorCheck {
     pub slot_out_of_range: usize,
 }
 
+/// Whole-table consistency of the interface spans.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct InterfaceSpanCheck {
+    pub interface_offsets: u64,
+    /// typeDefs whose start lane is not the `0xFFFF` sentinel.
+    pub types_with_interfaces: usize,
+    /// `Σ count` — larger than `interface_offsets` because spans are shared.
+    pub spans_total: u64,
+    pub distinct_blocks: usize,
+    pub out_of_range: usize,
+}
+
+impl InterfaceSpanCheck {
+    pub fn consistent(&self) -> bool {
+        self.out_of_range == 0 && self.types_with_interfaces > 0
+    }
+}
+
 impl PropertyAccessorCheck {
     pub fn consistent(&self) -> bool {
         self.slot_out_of_range == 0 && self.with_getter + self.with_setter > 0
@@ -536,9 +554,7 @@ impl<'a> MhyDecoder<'a> {
     ///
     /// The 6-byte record is `{u32 type_index, u16 slot}`. The type index is an
     /// index into the runtime `Il2CppType` array, not into typeDefs, so it
-    /// stays numeric until P2 resolves that array. Per-type attribution is
-    /// deliberately absent: the typeDef start/count lane does not partition
-    /// this table (see the design doc §0.7).
+    /// stays numeric until the array is loaded.
     pub fn interface_slot(&self, slot: u32) -> Result<(u32, u16)> {
         Ok((
             self.rec_u32("interface_offsets", slot as u64, 0)?,
@@ -549,6 +565,64 @@ impl<'a> MhyDecoder<'a> {
     pub fn interface_slot_count(&self) -> u64 {
         self.meta.count("interface_offsets").unwrap_or(0)
     }
+
+    /// Interface slice of one typeDef, i.e. the runtime's own formula.
+    ///
+    /// `sub_4340D9C` builds `klass->interfaceOffsets` from exactly these two
+    /// lanes (design doc §0.17):
+    ///
+    /// ```text
+    /// entry = interface_offsets[(u16[typeDef+0x32] - 12604) + i]
+    /// for i in 0 .. (u8[typeDef+0x42] - 116)
+    /// ```
+    ///
+    /// A start of `0xFFFF` means "no interfaces", not "starts at 65535". Spans
+    /// are **shared** across a hierarchy — a derived type repeats its base's
+    /// lane values, so `Σ count` (104,086) deliberately exceeds the table
+    /// length (48,607); that is why an ownership map cannot be built by
+    /// partitioning the table.
+    pub fn interface_slots(&self, t: u32) -> Result<Vec<(u32, u16)>> {
+        let def = self.type_def(t)?;
+        if def.interface_offsets_start == 0xFFFF {
+            return Ok(Vec::new());
+        }
+        let mut slots = Vec::with_capacity(def.interface_offsets_count as usize);
+        for i in 0..def.interface_offsets_count {
+            let slot = def.interface_offsets_start + i;
+            if slot >= self.interface_slot_count() as u32 {
+                break;
+            }
+            slots.push(self.interface_slot(slot)?);
+        }
+        Ok(slots)
+    }
+
+    /// Whole-table check of the interface spans.
+    pub fn interface_span_check(&self) -> Result<InterfaceSpanCheck> {
+        let total = self.interface_slot_count();
+        let mut check = InterfaceSpanCheck {
+            interface_offsets: total,
+            ..InterfaceSpanCheck::default()
+        };
+        let mut blocks: HashMap<(u32, u32), usize> = HashMap::new();
+        for t in 0..self.type_count() as u32 {
+            let def = self.type_def(t)?;
+            if def.interface_offsets_start == 0xFFFF {
+                continue;
+            }
+            check.types_with_interfaces += 1;
+            check.spans_total += u64::from(def.interface_offsets_count);
+            *blocks
+                .entry((def.interface_offsets_start, def.interface_offsets_count))
+                .or_insert(0) += 1;
+            if def.interface_offsets_start as u64 + u64::from(def.interface_offsets_count) > total {
+                check.out_of_range += 1;
+            }
+        }
+        check.distinct_blocks = blocks.len();
+        Ok(check)
+    }
+
 
     /// Owner type of every propertyDef, from the typeDef property ranges.
     ///
@@ -747,7 +821,8 @@ mod tests {
             "field_defs": {"offset": 96, "stride": 8, "count": 1},
             "field_layout_index": {"offset": 104, "stride": 4, "count": 1},
             "field_layout_entries": {"offset": 108, "stride": 4, "count": 1},
-            "property_defs": {"offset": 132, "stride": 10, "count": 1}
+            "property_defs": {"offset": 132, "stride": 10, "count": 1},
+            "interface_offsets": {"offset": 142, "stride": 6, "count": 1}
         },
         "pools": {
             "string_pool": {"offset": 112, "size": 8},
@@ -758,9 +833,10 @@ mod tests {
     fn fixture_data(mut type_def: [u8; 70]) -> Vec<u8> {
         // payload base 16; rel layout: typeDef 0..70, methodDef 70..96,
         // fieldDef 96..104, layout index 104..108, layout entries 108..112,
-        // string pool 112..120, layout groups 120..132, propertyDef 132..142.
+        // string pool 112..120, layout groups 120..132, propertyDef 132..142,
+        // interfaceOffset 142..148.
         const BASE: usize = 16;
-        const TOTAL: usize = BASE + 142;
+        const TOTAL: usize = BASE + 148;
         let mut data = vec![0u8; TOTAL];
         data[..4].copy_from_slice(b"MHY\0");
 
@@ -773,6 +849,8 @@ mod tests {
             .copy_from_slice(&(1u16.wrapping_sub(TD_FIELD_COUNT_ADD as u16)).to_le_bytes());
         type_def[0x0C..0x10].copy_from_slice(&TD_METHOD_START_ADD.to_le_bytes());
         type_def[0x38..0x3A].copy_from_slice(&(1u16 ^ TD_METHOD_COUNT_XOR).to_le_bytes());
+        type_def[0x32..0x34].copy_from_slice(&12_604u16.to_le_bytes());
+        type_def[0x42] = 117;
         data[BASE..BASE + 70].copy_from_slice(&type_def);
 
         // type 0 -> group 0; group 0 layout start 0; entry 0 = 0x10 + static.
@@ -852,6 +930,22 @@ mod tests {
             (0u8).wrapping_add(MD_PARAM_COUNT_ADD as u8)
                 .wrapping_sub((pos & 0xFF) as u8)
         );
+    }
+
+    /// Interface spans: the runtime slice formula, plus the `0xFFFF` sentinel.
+    #[test]
+    fn interface_slots_follow_the_runtime_span() {
+        let dec = decode_fixture();
+        let def = dec.type_def(0).unwrap();
+        assert_eq!(def.interface_offsets_start, 0);
+        assert_eq!(def.interface_offsets_count, 1);
+        let slots = dec.interface_slots(0).unwrap();
+        assert_eq!(slots, vec![(0u32, 0u16)]);
+        let check = dec.interface_span_check().unwrap();
+        assert_eq!(check.interface_offsets, 1);
+        assert_eq!(check.types_with_interfaces, 1);
+        assert_eq!(check.spans_total, 1);
+        assert!(check.consistent());
     }
 
     /// Property accessors: `+0x06` is the setter (additive), `+0x08` the getter

@@ -254,7 +254,9 @@ impl MhyMetadata {
                 "property_names": named,
                 "interface_slots": named,
                 "interface_type_names": typed,
-                "interface_slot_owners": false,
+                // Owner comes from the typeDef span the runtime itself slices
+                // with (`sub_4340D9C`); spans are shared across a hierarchy.
+                "interface_slot_owners": true,
                 // Accessor slots are pure metadata arithmetic; the property
                 // *type* additionally needs the `Il2CppType[]` table.
                 "property_accessors": true,

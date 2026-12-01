@@ -137,6 +137,13 @@ fn write_header<W: Write>(
         "//           sum==parameter_defs:{} sentinel_mismatch:{} out_of_range:{}",
         check.parameters == check.parameter_defs, check.sentinel_mismatches, check.out_of_range
     )?;
+    let spans = input.decoder.interface_span_check()?;
+    writeln!(
+        out,
+        "// ifaces  : {} typeDefs / {} span slots over {} entries, {} distinct blocks, out_of_range:{}",
+        spans.types_with_interfaces, spans.spans_total, spans.interface_offsets,
+        spans.distinct_blocks, spans.out_of_range
+    )?;
     let props = input.decoder.property_accessor_check()?;
     writeln!(
         out,
@@ -164,6 +171,14 @@ fn write_header<W: Write>(
     writeln!(
         out,
         "//             method return type, parameter count/start, parameter types and names."
+    )?;
+    writeln!(
+        out,
+        "//             implemented interfaces (typeDef +0x32/+0x42 span -> interface_offsets;"
+    )?;
+    writeln!(
+        out,
+        "//             spans are shared with the base class, so they repeat across a hierarchy);"
     )?;
     writeln!(
         out,
@@ -311,6 +326,21 @@ fn write_type<W: Write>(
             "    public {} {method_name}({}); // g={g}, {}, {entry_note}",
             signature.return_type, signature.parameters, signature.note
         )?;
+    }
+
+    // Interface slice: same formula the runtime uses to build
+    // `klass->interfaceOffsets` (`sub_4340D9C`), so the attribution is the
+    // engine's own, not a partition guess.
+    if def.interface_offsets_start != 0xFFFF {
+        for i in 0..def.interface_offsets_count {
+            let slot = def.interface_offsets_start + i;
+            let (type_index, vtable_slot) = input.decoder.interface_slot(slot)?;
+            let label = type_label(input, type_index).0;
+            writeln!(
+                out,
+                "    // implements {label} @vtable {vtable_slot}  // slot_id={slot}"
+            )?;
+        }
     }
 
     if let Some(start) = def.property_start {
@@ -606,6 +636,31 @@ mod tests {
             "signature header"
         );
         assert!(text.contains("sum==parameter_defs:true sentinel_mismatch:0 out_of_range:0"));
+        // Interfaces: the runtime slices the table with the typeDef span, so the
+        // Unity UI contract is the anchor (`Text` vs `Image` differ by exactly
+        // the two Image-only interfaces).
+        assert!(
+            text.contains(
+                "// ifaces  : 40731 typeDefs / 104080 span slots over 48607 entries, \
+                 13663 distinct blocks, out_of_range:0"
+            ),
+            "interface header"
+        );
+        for line in [
+            "    // implements UnityEngine.UI.IClippable @vtable 56  // slot_id=941",
+            "    // implements UnityEngine.UI.ILayoutElement @vtable 71  // slot_id=945",
+        ] {
+            assert!(text.contains(line), "missing interface line: {line}");
+        }
+        assert!(text.contains(
+            "    // implements UnityEngine.ICanvasRaycastFilter @vtable 82  // slot_id=884"
+        ));
+        assert_eq!(
+            text.matches("// implements ").count(),
+            104_080,
+            "every span slot must emit exactly one line"
+        );
+
         // Properties: accessor slots are class-local method indexes, and the
         // type comes from the accessor — Vector3's Unity contract is the anchor.
         assert!(
