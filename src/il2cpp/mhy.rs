@@ -239,6 +239,8 @@ impl MhyMetadata {
                 "method_names": named,
                 "field_layout": named,
                 "property_names": named,
+                "interface_slots": named,
+                "interface_slot_owners": false,
                 "property_accessors": false,
                 "parameter_names": false,
                 "parent_chain": false,

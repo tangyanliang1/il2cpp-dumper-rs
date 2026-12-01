@@ -742,6 +742,26 @@ fn run_mhy_methods(
          records and getter/setter lanes have no verified formula, so they stay unreported.",
     );
 
+    // ---- interface-slot-index.tsv -------------------------------------------
+    // The 6-byte slot table is internally consistent (type index < 751,345 for
+    // every record, vtable slot <= 249), but the typeDef start/count lane does
+    // not partition it, so rows are not attributed to a declaring type.
+    let slot_count = decoder.interface_slot_count();
+    let slot_path = dir.join("interface-slot-index.tsv");
+    {
+        let mut out = BufWriter::new(fs::File::create(&slot_path)?);
+        writeln!(out, "slot_id\tinterface_type_index\tvtable_slot")?;
+        for slot in 0..slot_count as u32 {
+            let (type_index, vtable_slot) = decoder.interface_slot(slot)?;
+            writeln!(out, "{slot}\t{type_index}\t{vtable_slot}")?;
+        }
+    }
+    print_success(&format!(
+        "Interface slots: {} ({} rows, owner attribution withheld)",
+        style(slot_path.display().to_string()).white().bold(),
+        slot_count
+    ));
+
     if let (Some(mp), Some(elf_map)) = (method_pointers, elfs) {
         let sp = spinner("Writing method map...");
         let map_path = dir.join("method-map.csv");

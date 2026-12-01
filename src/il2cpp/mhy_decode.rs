@@ -382,6 +382,24 @@ impl<'a> MhyDecoder<'a> {
         Ok(owners)
     }
 
+    /// `(interface type index, vtable slot)` of interface slot `slot`.
+    ///
+    /// The 6-byte record is `{u32 type_index, u16 slot}`. The type index is an
+    /// index into the runtime `Il2CppType` array, not into typeDefs, so it
+    /// stays numeric until P2 resolves that array. Per-type attribution is
+    /// deliberately absent: the typeDef start/count lane does not partition
+    /// this table (see the design doc §0.7).
+    pub fn interface_slot(&self, slot: u32) -> Result<(u32, u16)> {
+        Ok((
+            self.rec_u32("interface_offsets", slot as u64, 0)?,
+            self.rec_u16("interface_offsets", slot as u64, 4)?,
+        ))
+    }
+
+    pub fn interface_slot_count(&self) -> u64 {
+        self.meta.count("interface_offsets").unwrap_or(0)
+    }
+
     /// Owner type of every propertyDef, from the typeDef property ranges.
     ///
     /// Same contract as [`Self::method_owner_map`]: overlapping ranges are an
@@ -677,6 +695,24 @@ mod tests {
         }
         let owners = dec.property_owner_map().expect("property owners");
         assert_eq!(owners.len() as u64, dec.property_count());
+        // Interface slot table: every record's type index stays inside the
+        // runtime Il2CppType index space, and VCHumanoidMove's first slot is
+        // the cross-checked sample from decrypt.py --interfaces.
+        assert_eq!(dec.interface_slot_count(), 48_607);
+        for slot in 0..dec.interface_slot_count() as u32 {
+            let (type_index, vtable_slot) = dec.interface_slot(slot).unwrap();
+            // 751,345 is the PE-side Il2CppType count; Android has not been
+            // located yet, so this only asserts "index space, not typeDef id".
+            assert!(type_index < 751_346, "slot {slot} type_index {type_index}");
+            assert!(vtable_slot <= 1_000, "slot {slot} vtable {vtable_slot}");
+        }
+        let slots: Vec<(u32, u16)> = (3_582..3_586)
+            .map(|slot| dec.interface_slot(slot).unwrap())
+            .collect();
+        assert_eq!(
+            slots,
+            vec![(421_921, 65), (375_125, 4), (618_592, 8), (115_814, 18)]
+        );
         // The first owner is whatever typeDef owns property slot 0, so assert
         // the range agreement rather than a type index.
         assert_eq!(dec.type_def(owners[0]).unwrap().property_start, Some(0));
