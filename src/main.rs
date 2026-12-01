@@ -692,7 +692,7 @@ fn run_mhy_stage(
 
     match level {
         "methods" => {
-            run_mhy_methods(&meta, std::path::Path::new(output_dir), None, None, None, None, false)?;
+            run_mhy_methods(&meta, std::path::Path::new(output_dir), None, None, None, None, None, None, false)?;
         }
         "full" => {
             run_mhy_methods(
@@ -702,6 +702,8 @@ fn run_mhy_stage(
                 elfs.as_ref(),
                 type_table.as_ref(),
                 generic_tables.as_ref(),
+                Some(binary_bytes),
+                relocation_map.as_ref(),
                 dump_cs,
             )?;
         }
@@ -738,6 +740,8 @@ fn run_mhy_methods(
     elfs: Option<&mhy_runtime::ElfSegmentMap>,
     type_table: Option<&mhy_types::TypeTable>,
     generics: Option<&mhy_generics::MhyGenericTables>,
+    binary: Option<&[u8]>,
+    relocs: Option<&mhy_relocs::RelocationMap>,
     dump_cs: bool,
 ) -> Result<()> {
     let decoder = MhyDecoder::new(meta);
@@ -1107,8 +1111,10 @@ fn run_mhy_methods(
                 decoder: &decoder,
                 type_table,
                 generics,
-                method_pointers,
+                binary,
+                relocs,
                 elfs,
+                method_pointers,
                 profile_name: &meta.profile.name,
                 binary_sha256: &binary_sha,
             },
@@ -1122,8 +1128,10 @@ fn run_mhy_methods(
             "dump.cs is a skeleton: parent type, method signature, parameter names, \
              implemented interfaces, property accessors, the property type, method visibility, \
              static/virtual/abstract flags, nested ownership and (with startup metadata) \
-             image/assembly ranges are decoded. Custom attributes and generic arguments remain \
-             unresolved, and field offsets are per-type metadata layout, not live-object offsets. \
+             image/assembly ranges, plus generic arguments through the generic-class and \
+             generic-inst tables, are decoded. Custom attributes and generic-method container \
+             slots remain unresolved, 5 `typedbyref` intrinsic slots keep an explicit marker, \
+             and field offsets are per-type metadata layout, not live-object offsets. \
              It is not intended to compile.",
         );
     }

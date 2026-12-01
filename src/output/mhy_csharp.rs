@@ -16,7 +16,8 @@
 //! | method visibility / flags / vtable slots | known from methodDef attributes; fieldDef has no field-visibility word |
 //! | nested ownership | known from the typeDef +0x20 lane, exactly matching the nested_types set |
 //! | image/assembly name and typeDef range | known when authenticated startup-metadata.dat is loaded; 86,627 owned + 2 explicitly unassigned |
-//! | custom attributes / generic arguments | **unknown** |
+//! | generic arguments (incl. nested, arrays, pointers) | known when generic tables load; 1,542 generic parents all named, 5 `typedbyref` intrinsic slots stay marked |
+//! | custom attributes / generic-method container slots | **unknown** |
 //!
 //! Emitting the file is opt-in (`--mhy-dump-cs`). The capability report raises
 //! `field_type_names` / `parent_chain` only when the `Il2CppType[]` array is
@@ -632,16 +633,24 @@ fn resolved_type(input: &DumpCsInput<'_>, type_index: u32, depth: usize) -> Opti
         if !name.is_empty() {
             return Some((to_cs_type(&name), kind));
         }
+        if let Some(td) = record.type_def_index() {
+            if td as u64 >= input.types.len() as u64 {
+                return None;
+            }
+            // The typeDef exists but its name index decodes to an empty string.
+            // Ownership is still known, so keep the identity instead of discarding it.
+            return Some((format!("<noname_{td}>"), kind));
+        }
         return primitive_cs(&kind).map(|name| (name.to_string(), kind));
     }
 
     let generics = input.generics?;
     let class = generics.class(record.data)?;
     let def = input.types.get(class.type_def_index as usize)?;
-    let base = def.display_name();
-    if base.is_empty() {
-        return None;
-    }
+    let base = match def.display_name() {
+        name if name.is_empty() => format!("<noname_{}>", class.type_def_index),
+        name => name,
+    };
     let inst = generics.inst(class.inst_index)?;
     let mut arguments = Vec::with_capacity(inst.arguments.len());
     for &argument in &inst.arguments {
@@ -891,6 +900,8 @@ mod tests {
                 decoder: &decoder,
                 type_table: Some(&table),
                 generics: Some(&generics),
+                binary: Some(&binary),
+                relocs: Some(&relocs),
                 method_pointers: None,
                 elfs: Some(&map),
                 profile_name: &profile.name,
@@ -961,6 +972,14 @@ mod tests {
             "// generics: 402074 classes / 68366 insts / 86199 arguments / max_arity 10, pointer_missing:0"
         ));
         assert!(!text.contains("/*genericinst*/ object"));
+        // Arguments nest: the outer List`1 argument is itself a generic inst.
+        assert!(text.contains(
+            "public System.Collections.Generic.List`1<System.Collections.Generic.KeyValuePair`2<System.DateTime, System.TimeType>> transitions;"
+        ));
+        // `typedbyref` is a CLR intrinsic with no typeDef behind it; it is the
+        // only placeholder left in the whole file, so it must not grow silently.
+        assert_eq!(text.matches("/*typedbyref*/ object").count(), 5);
+        assert!(!text.contains("/*valuetype*/ object"));
         // Method signatures are decoded end to end: the Vector3 ctors carry
         // their real float parameters, and Slerp its three Vector3/float ones.
         assert!(text.contains("    public void .ctor(float x, float y, float z); // g=17852, params=3@22115"));
@@ -1025,7 +1044,7 @@ mod tests {
             "every property must emit exactly one line"
         );
         assert!(
-            text.contains("// UNKNOWN   : attributes (custom attributes),"),
+            text.contains("// UNKNOWN   : custom attributes; method generic-container"),
             "unknown header"
         );
         // Method attributes are real metadata: the header histogram and the
