@@ -29,14 +29,19 @@ use std::path::{Path, PathBuf};
 
 use crate::error::Result;
 use crate::il2cpp::mhy_decode::{MhyDecoder, MhyImage, MhyImageCheck, MhyMethodFlags, MhyTypeDef};
+use crate::il2cpp::mhy_generics::MhyGenericTables;
+use crate::il2cpp::mhy_relocs::RelocationMap;
 use crate::il2cpp::mhy_runtime::{ElfSegmentMap, MethodPointers};
-use crate::il2cpp::mhy_types::{resolve_parent, resolve_type_label, ParentRef, TypeTable};
+use crate::il2cpp::mhy_types::{kind_name, resolve_parent, resolve_type_label, ParentRef, TypeTable};
 
 /// Everything `dump.cs` needs from the caller.
 pub struct DumpCsInput<'a> {
     pub types: &'a [MhyTypeDef],
     pub decoder: &'a MhyDecoder<'a>,
     pub type_table: Option<&'a TypeTable>,
+    pub generics: Option<&'a MhyGenericTables>,
+    pub binary: Option<&'a [u8]>,
+    pub relocs: Option<&'a RelocationMap>,
     pub method_pointers: Option<&'a MethodPointers>,
     pub elfs: Option<&'a ElfSegmentMap>,
     /// Profile name / build id, echoed in the header so a dump can be traced back.
@@ -94,6 +99,7 @@ struct ParentStats {
     none: usize,
     typed: usize,
     generic: usize,
+    generic_resolved: usize,
     unresolved: usize,
 }
 
@@ -111,7 +117,12 @@ fn parent_stats(input: &DumpCsInput<'_>) -> ParentStats {
             Some(table) => match resolve_parent(table, input.types, def.parent_type_index) {
                 ParentRef::None => stats.none += 1,
                 ParentRef::TypeDef(_) => stats.typed += 1,
-                ParentRef::GenericInst(_) => stats.generic += 1,
+                ParentRef::GenericInst(idx) => {
+                    stats.generic += 1;
+                    if resolved_type(input, idx, 0).is_some() {
+                        stats.generic_resolved += 1;
+                    }
+                }
                 ParentRef::Unresolved(_) => stats.unresolved += 1,
             },
         }
@@ -143,15 +154,23 @@ fn write_header<W: Write>(
         )?;
         writeln!(out, "//           names + type ranges come from startup-metadata.dat (74 x 40 B records)")?;
     }
+    if let Some(generics) = input.generics {
+        let stats = generics.stats;
+        writeln!(
+            out,
+            "// generics: {} classes / {} insts / {} arguments / max_arity {}, pointer_missing:0",
+            stats.classes, stats.insts, stats.arguments, stats.max_arguments
+        )?;
+    }
     let total = input.types.len();
     let resolved = if total == 0 {
         0.0
     } else {
-        100.0 * parents.typed as f64 / total as f64
+        100.0 * (parents.typed + parents.generic_resolved) as f64 / total as f64
     };
     let mut counts = format!(
-        "{} typed / {} genericinst / {} no-parent ({resolved:.1}% resolved)",
-        parents.typed, parents.generic, parents.none
+        "{} typed / {} genericinst ({} named) / {} no-parent ({resolved:.1}% resolved)",
+        parents.typed, parents.generic, parents.generic_resolved, parents.none
     );
     if parents.unresolved > 0 {
         counts.push_str(&format!(" / {} unresolved", parents.unresolved));
@@ -278,23 +297,20 @@ fn write_header<W: Write>(
     if images.images != 0 {
         writeln!(out, "//             image/assembly names and their contiguous typeDef ranges.")?;
     }
+    if input.generics.is_some() {
+        writeln!(out, "//             generic-class definitions and every generic argument, recursively rendered.")?;
+    }
     writeln!(
         out,
-        "// UNKNOWN   : attributes (custom attributes), method generic-container slot semantics"
+        "// UNKNOWN   : custom attributes; method generic-container slot semantics beyond its index."
     )?;
-    writeln!(
-        out,
-        "//             beyond the index itself, generic arguments{}.",
-        if images.images == 0 { ", image/assembly (startup file absent)" } else { "" }
-    )?;
-    writeln!(
-        out,
-        "//             A generic-instantiation"
-    )?;
-    writeln!(
-        out,
-        "//             parent prints as <genericinst>: its element link is not in the image."
-    )?;
+    if input.generics.is_none() {
+        writeln!(out, "//             generic arguments (generic tables absent).")?;
+        writeln!(out, "//             A generic-instantiation parent keeps its type_index placeholder.")?;
+    }
+    if images.images == 0 {
+        writeln!(out, "//             image/assembly (startup file absent).")?;
+    }
     writeln!(
         out,
         "// OFFSETS   : per-type metadata layout, NOT live-object offsets after inheritance."
@@ -327,7 +343,11 @@ fn parent_clause(input: &DumpCsInput<'_>, def: &MhyTypeDef) -> Option<String> {
                 to_cs_type(&name)
             })
         }
-        ParentRef::GenericInst(idx) => Some(format!("<genericinst type_index={idx}>")),
+        ParentRef::GenericInst(idx) => Some(
+            resolved_type(input, idx, 0)
+                .map(|(name, _)| name)
+                .unwrap_or_else(|| format!("<genericinst type_index={idx}>"))
+        ),
         ParentRef::Unresolved(idx) => Some(format!("<unresolved type_index={idx}>")),
     }
 }
@@ -547,26 +567,55 @@ fn write_property<W: Write>(
     Ok(())
 }
 
+/// Resolve one type recursively. GENERICINST `data` is a generic-class index;
+/// the class selects both its definition typeDef and an argument vector.
+fn resolved_type(input: &DumpCsInput<'_>, type_index: u32, depth: usize) -> Option<(String, String)> {
+    if depth > 64 {
+        return None;
+    }
+    let table = input.type_table?;
+    let record = table.get(type_index.into())?;
+    let kind = kind_name(record.kind).to_string();
+    if record.kind != 0x15 {
+        let (_, name) = resolve_type_label(table, input.decoder, input.types, type_index);
+        if !name.is_empty() {
+            return Some((to_cs_type(&name), kind));
+        }
+        return primitive_cs(&kind).map(|name| (name.to_string(), kind));
+    }
+
+    let generics = input.generics?;
+    let class = generics.class(record.data)?;
+    let def = input.types.get(class.type_def_index as usize)?;
+    let base = def.display_name();
+    if base.is_empty() {
+        return None;
+    }
+    let inst = generics.inst(class.inst_index)?;
+    let mut arguments = Vec::with_capacity(inst.arguments.len());
+    for &argument in &inst.arguments {
+        arguments.push(resolved_type(input, argument, depth + 1)?.0);
+    }
+    Some((format!("{}<{}>", to_cs_type(&base), arguments.join(", ")), kind))
+}
+
 /// `(label, kind)` of a member `type_index`.
-///
-/// The kind is the truth; the label is only a name when the record actually
-/// carries one. PTR / ARRAY / SZARRAY / GENERICINST keep the `/*kind*/ object`
-/// shape so no type is invented for them.
 fn type_label(input: &DumpCsInput<'_>, type_index: u32) -> (String, String) {
-    let (kind, type_name) = match input.type_table {
-        Some(table) => resolve_type_label(table, input.decoder, input.types, type_index),
-        None => ("unresolved".to_string(), String::new()),
+    let Some(table) = input.type_table else {
+        return (UNRESOLVED.to_string(), "unresolved".to_string());
     };
-    let label = if !type_name.is_empty() {
-        to_cs_type(&type_name)
-    } else if let Some(primitive) = primitive_cs(kind.as_str()) {
-        // The kind *is* the type for the primitives: no guessing involved.
-        primitive.to_string()
-    } else if kind == "unresolved" {
+    let Some(record) = table.get(type_index.into()) else {
+        return (UNRESOLVED.to_string(), "unresolved".to_string());
+    };
+    let kind = kind_name(record.kind).to_string();
+    if let Some(resolved) = resolved_type(input, type_index, 0) {
+        return resolved;
+    }
+    let label = if kind == "unresolved" {
         UNRESOLVED.to_string()
     } else {
-        // ptr/array/szarray/genericinst: the element link is not in the image,
-        // so state the kind instead of inventing `object`.
+        // ptr/array/szarray still have no verified element lane. A malformed
+        // or unavailable generic table likewise remains explicitly marked.
         format!("/*{kind}*/ object")
     };
     (label, kind)
@@ -768,6 +817,18 @@ mod tests {
             86_629,
         )
         .expect("type table");
+        let relocs = crate::il2cpp::mhy_relocs::RelocationMap::from_elf64(&binary, &map)
+            .expect("relocation table")
+            .expect("RELATIVE relocations");
+        let generics = crate::il2cpp::mhy_generics::MhyGenericTables::load(
+            &profile,
+            meta.startup.as_deref().expect("startup"),
+            &binary,
+            &map,
+            &relocs,
+            86_629,
+        )
+        .expect("generic tables");
 
         let dir = std::env::temp_dir().join(format!("mhy-dumpcs-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -778,6 +839,7 @@ mod tests {
                 types: &types,
                 decoder: &decoder,
                 type_table: Some(&table),
+                generics: Some(&generics),
                 method_pointers: None,
                 elfs: Some(&map),
                 profile_name: &profile.name,
@@ -841,9 +903,13 @@ mod tests {
         // The header states the decode coverage, and unknown things must stay
         // marked instead of being guessed.
         assert!(
-            text.contains("// parents : 83463 typed / 1542 genericinst / 1624 no-parent (96.3% resolved)"),
+            text.contains("// parents : 83463 typed / 1542 genericinst (1542 named) / 1624 no-parent (98.1% resolved)"),
             "parent header"
         );
+        assert!(text.contains(
+            "// generics: 402074 classes / 68366 insts / 86199 arguments / max_arity 10, pointer_missing:0"
+        ));
+        assert!(!text.contains("/*genericinst*/ object"));
         // Method signatures are decoded end to end: the Vector3 ctors carry
         // their real float parameters, and Slerp its three Vector3/float ones.
         assert!(text.contains("    public void .ctor(float x, float y, float z); // g=17852, params=3@22115"));
@@ -972,9 +1038,8 @@ mod tests {
         // every record in this build.
         assert!(!text.contains("public <unresolved> "));
         assert!(!text.contains("inheritance (<unresolved>)"));
-        // `<genericinst>` is only for generic parents: it must not swallow the
-        // ordinary ones.
-        assert!(text.contains(": <genericinst type_index="));
+        // Every generic parent now resolves through its generic-class and inst.
+        assert!(!text.contains(": <genericinst type_index="));
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(dir.join("image-index.tsv")).ok();
         std::fs::remove_dir(&dir).ok();

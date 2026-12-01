@@ -6,6 +6,7 @@ pub mod layout;
 pub mod metadata;
 pub mod mhy;
 pub mod mhy_decode;
+pub mod mhy_generics;
 pub mod mhy_profile;
 pub mod mhy_relocs;
 pub mod mhy_runtime;

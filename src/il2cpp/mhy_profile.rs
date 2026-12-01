@@ -86,6 +86,14 @@ pub struct MhyRuntime {
     pub type_table_va: Option<u64>,
     /// Number of `Il2CppType` records at `type_table_va`.
     pub type_table_count: Option<u64>,
+    /// Static `Il2CppMetadataRegistration`; packed RELATIVE +0x58 names the
+    /// generic-inst table. These two independent anchors prevent index shifts.
+    #[serde(default)]
+    pub metadata_registration_va: Option<u64>,
+    #[serde(default)]
+    pub generic_inst_table_va: Option<u64>,
+    #[serde(default)]
+    pub generic_inst_count: Option<u64>,
     /// SHA-256 of the `u64` snapshot file (715,976 × 8 bytes), if one is used.
     pub method_pointers_snapshot_sha256: Option<String>,
     /// How the snapshot values are to be read: `link_time_va` (this build) or
@@ -100,6 +108,8 @@ pub struct MhyRuntime {
 #[derive(Debug, Clone, Deserialize)]
 pub struct MhyStartup {
     pub images: MhyStridedSection,
+    #[serde(default)]
+    pub generic_classes: Option<MhyStridedSection>,
     pub sha256: Option<String>,
     pub size: Option<u64>,
 }

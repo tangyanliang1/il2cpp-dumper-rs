@@ -173,6 +173,16 @@ impl MhyMetadata {
                 "startup image table ends at {end}, past file size {}", data.len()
             )));
         }
+        if let Some(classes) = startup.generic_classes.as_ref() {
+            let class_end = classes.offset.checked_add(classes.byte_len()).ok_or_else(|| {
+                Error::InvalidMetadata("startup generic-class extent overflow".into())
+            })?;
+            if class_end > data.len() as u64 {
+                return Err(Error::InvalidMetadata(format!(
+                    "startup generic-class table ends at {class_end}, past file size {}", data.len()
+                )));
+            }
+        }
         self.startup = Some(data);
         Ok(())
     }
@@ -314,6 +324,11 @@ impl MhyMetadata {
                 "method_vtable_slots": true,
                 "image_assembly_names": self.startup.is_some(),
                 "image_typedef_ranges": self.startup.is_some(),
+                "generic_arguments": type_table.is_some() && self.startup.is_some()
+                    && self.profile.runtime.as_ref().map_or(false, |r|
+                        r.metadata_registration_va.is_some()
+                        && r.generic_inst_table_va.is_some()
+                        && r.generic_inst_count.is_some()),
                 "parent_chain": typed,
                 "events": false,
                 "generic_arguments": false,

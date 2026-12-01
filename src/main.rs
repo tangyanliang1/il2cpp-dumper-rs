@@ -20,6 +20,7 @@ use il2cpp_dumper::il2cpp::base::{Il2Cpp, VaSegment};
 use il2cpp_dumper::il2cpp::metadata::{Metadata, MetadataVariant};
 use il2cpp_dumper::il2cpp::mhy::{self, MhyMetadata};
 use il2cpp_dumper::il2cpp::mhy_decode::MhyDecoder;
+use il2cpp_dumper::il2cpp::mhy_generics;
 use il2cpp_dumper::il2cpp::mhy_profile::MhyProfile;
 use il2cpp_dumper::il2cpp::mhy_relocs;
 use il2cpp_dumper::il2cpp::mhy_runtime;
@@ -496,6 +497,8 @@ fn run_mhy_stage(
     // report, so the report can carry its stats instead of `null`.
     let mut method_pointers: Option<mhy_runtime::MethodPointers> = None;
     let mut type_table: Option<mhy_types::TypeTable> = None;
+    let mut generic_tables: Option<mhy_generics::MhyGenericTables> = None;
+    let mut relocation_map: Option<mhy_relocs::RelocationMap> = None;
     let mut elfs: Option<mhy_runtime::ElfSegmentMap> = None;
     if level == "full" {
         let map = mhy_runtime::ElfSegmentMap::from_elf64(binary_bytes)?;
@@ -553,6 +556,7 @@ fn run_mhy_stage(
                     mp.stats.from_file,
                     relocs.len()
                 ));
+                relocation_map = Some(relocs);
                 Some(mp)
             }
             None => None,
@@ -651,6 +655,20 @@ fn run_mhy_stage(
                  {object} object (class, valuetype and object records carry a typeDef index)"
             ));
             type_table = Some(table);
+            if let (Some(startup), Some(relocs)) = (meta.startup.as_deref(), relocation_map.as_ref()) {
+                let sp = spinner("Resolving generic classes and argument vectors...");
+                let generics = mhy_generics::MhyGenericTables::load(
+                    &meta.profile, startup, binary_bytes, &map, relocs, type_defs,
+                )?;
+                sp.finish_and_clear();
+                let stats = generics.stats;
+                print_success(&format!(
+                    "Generic tables (static): {} classes / {} insts / {} arguments, max arity {} \
+                     (all pointers and type indexes validated)",
+                    stats.classes, stats.insts, stats.arguments, stats.max_arguments
+                ));
+                generic_tables = Some(generics);
+            }
         }
 
         elfs = Some(map);
@@ -674,7 +692,7 @@ fn run_mhy_stage(
 
     match level {
         "methods" => {
-            run_mhy_methods(&meta, std::path::Path::new(output_dir), None, None, None, false)?;
+            run_mhy_methods(&meta, std::path::Path::new(output_dir), None, None, None, None, false)?;
         }
         "full" => {
             run_mhy_methods(
@@ -683,6 +701,7 @@ fn run_mhy_stage(
                 method_pointers.as_ref(),
                 elfs.as_ref(),
                 type_table.as_ref(),
+                generic_tables.as_ref(),
                 dump_cs,
             )?;
         }
@@ -718,6 +737,7 @@ fn run_mhy_methods(
     method_pointers: Option<&mhy_runtime::MethodPointers>,
     elfs: Option<&mhy_runtime::ElfSegmentMap>,
     type_table: Option<&mhy_types::TypeTable>,
+    generics: Option<&mhy_generics::MhyGenericTables>,
     dump_cs: bool,
 ) -> Result<()> {
     let decoder = MhyDecoder::new(meta);
@@ -1086,6 +1106,7 @@ fn run_mhy_methods(
                 types: &types,
                 decoder: &decoder,
                 type_table,
+                generics,
                 method_pointers,
                 elfs,
                 profile_name: &meta.profile.name,
