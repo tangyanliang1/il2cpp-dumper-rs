@@ -111,6 +111,7 @@ const IMG_COUNT_ADD: u32 = 0xFBE7_2742;
 // leaves the runtime word obfuscated, so both layers are required offline.
 const IMG_RUNTIME_START_XOR: u32 = 0x6492_405C;
 const IMG_RUNTIME_COUNT_XOR: u32 = 0x13DE_3D69;
+const IMG_ASSEMBLY_SUB: u32 = 322_135_341;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MhyImage {
@@ -118,11 +119,16 @@ pub struct MhyImage {
     pub name: String,
     pub type_start: u32,
     pub type_count: u32,
+    /// `record + 0x14`, de-obfuscated: in this sample 0..73 for all 74 images,
+    /// i.e. one assembly per image. `None` when the lane is the 0xFFFFFFFF
+    /// sentinel.
+    pub assembly_index: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MhyImageCheck {
     pub images: usize,
+    pub assembly_index_resolved: u32,
     pub owned_types: u32,
     pub unassigned_types: u32,
     pub contiguous: bool,
@@ -650,6 +656,20 @@ impl<'a> MhyDecoder<'a> {
             let runtime_count = read_u32(record, 3)?.wrapping_sub(w29)
                 .wrapping_add(IMG_COUNT_ADD) ^ IMG_RUNTIME_COUNT_XOR;
             let type_count = runtime_count ^ IMG_RUNTIME_COUNT_XOR;
+            // The image descriptor's assembly slot is an index into the 88-byte
+            // assembly array (qword_15D2C078 + 88 * i, sub_46BD0CC 0x46BE074).
+            let assembly_raw = read_u32(record, 5)?
+                .wrapping_sub(w29)
+                .wrapping_sub(IMG_ASSEMBLY_SUB);
+            let assembly_index = (assembly_raw != NO_INDEX).then_some(assembly_raw);
+            if let Some(a) = assembly_index {
+                if u64::from(a) >= layout.count {
+                    return Err(Error::InvalidMetadata(format!(
+                        "image {i} ({name}) names assembly {a}, past {} images",
+                        layout.count
+                    )));
+                }
+            }
             if type_start != expected_start {
                 return Err(Error::InvalidMetadata(format!(
                     "image {i} ({name}) starts at {type_start}, expected {expected_start}"
@@ -664,7 +684,13 @@ impl<'a> MhyDecoder<'a> {
                     self.type_count()
                 )));
             }
-            images.push(MhyImage { index: i as u32, name, type_start, type_count });
+            images.push(MhyImage {
+                index: i as u32,
+                name,
+                type_start,
+                type_count,
+                assembly_index,
+            });
         }
         Ok(images)
     }
@@ -682,6 +708,7 @@ impl<'a> MhyDecoder<'a> {
         let unassigned = owners.iter().filter(|owner| owner.is_none()).count() as u32;
         let check = MhyImageCheck {
             images: images.len(),
+            assembly_index_resolved: images.iter().filter(|i| i.assembly_index.is_some()).count() as u32,
             owned_types: self.type_count() as u32 - unassigned,
             unassigned_types: unassigned,
             contiguous: true,

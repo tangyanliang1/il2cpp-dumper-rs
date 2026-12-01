@@ -85,9 +85,14 @@ pub fn write(dir: &Path, input: &DumpCsInput<'_>) -> Result<PathBuf> {
 
 fn write_image_index(dir: &Path, images: &[MhyImage]) -> Result<()> {
     let mut out = BufWriter::new(fs::File::create(dir.join("image-index.tsv"))?);
-    writeln!(out, "image_id\tname\ttype_start\ttype_count")?;
+    writeln!(out, "image_id\tname\ttype_start\ttype_count\tassembly_index")?;
     for image in images {
-        writeln!(out, "{}\t{}\t{}\t{}", image.index, image.name, image.type_start, image.type_count)?;
+        let assembly = image.assembly_index.map(|a| a.to_string()).unwrap_or_else(|| "-".into());
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}",
+            image.index, image.name, image.type_start, image.type_count, assembly
+        )?;
     }
     out.flush()?;
     Ok(())
@@ -153,7 +158,12 @@ fn write_header<W: Write>(
             "// images  : {} assemblies / {} owned typeDefs / {} unassigned, start_mismatch:0",
             images.images, images.owned_types, images.unassigned_types
         )?;
-        writeln!(out, "//           names + type ranges come from startup-metadata.dat (74 x 40 B records)")?;
+        writeln!(
+            out,
+            "//           names + type ranges + assembly index from startup-metadata.dat \
+             (74 x 40 B records); assembly slots resolved: {}/{}",
+            images.assembly_index_resolved, images.images
+        )?;
     }
     if let Some(generics) = input.generics {
         let stats = generics.stats;
@@ -975,13 +985,18 @@ mod tests {
             "// namespace: motion4hi | image=Assembly-CSharp-firstpass.dll | typeDef=8807 "
         ));
         let image_index = std::fs::read_to_string(dir.join("image-index.tsv")).unwrap();
-        assert!(image_index.starts_with("image_id\tname\ttype_start\ttype_count\n0\tmscorlib.dll\t0\t1324\n"));
-        assert!(image_index.contains("\n6\tUnityEngine.CoreModule.dll\t2157\t522\n"));
-        assert!(image_index.contains("\n73\tAssembly-CSharp.dll\t10862\t75765\n"));
+        assert!(image_index.starts_with(
+            "image_id\tname\ttype_start\ttype_count\tassembly_index\n\
+             0\tmscorlib.dll\t0\t1324\t0\n"
+        ));
+        assert!(image_index.contains("\n6\tUnityEngine.CoreModule.dll\t2157\t522\t6\n"));
+        assert!(image_index.contains("\n73\tAssembly-CSharp.dll\t10862\t75765\t73\n"));
         assert_eq!(image_index.lines().count(), 75);
         let (images, owners, image_check) = decoder.type_image_map().unwrap();
         assert_eq!(images.len(), 74);
         assert_eq!(image_check.owned_types, 86_627);
+        // Every image names the assembly at its own index: 74/74 resolved.
+        assert_eq!(image_check.assembly_index_resolved, 74);
         assert_eq!(image_check.unassigned_types, 2);
         assert_eq!(owners[86627], None);
         assert_eq!(owners[86628], None);
