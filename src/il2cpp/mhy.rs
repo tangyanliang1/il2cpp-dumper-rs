@@ -162,8 +162,10 @@ impl MhyMetadata {
         check: &FingerprintCheck,
         level: &str,
         runtime: Option<&crate::il2cpp::mhy_runtime::MethodPointerStats>,
+        type_table: Option<(u64, u64)>,
     ) -> serde_json::Value {
         let named = level == "methods" || level == "full";
+        let typed = type_table.is_some();
         let has_runtime = level == "full";
         let sections: Vec<serde_json::Value> = self
             .sections
@@ -233,14 +235,25 @@ impl MhyMetadata {
                     "method_pointers_nonzero": serde_json::Value::Null,
                 }),
             },
+            "il2cpp_type_table": match type_table {
+                Some((va, count)) => serde_json::json!({
+                    "va": format!("{va:#X}"),
+                    "count": count,
+                    "stride": 16,
+                    "status": "read_from_static_data_rel_ro",
+                }),
+                None => serde_json::json!({ "status": "not_loaded" }),
+            },
             "capabilities": {
                 "format_identification": true,
                 "section_table": true,
                 "type_names": named,
                 "method_names": named,
                 "field_layout": named,
+                "field_type_names": typed,
                 "property_names": named,
                 "interface_slots": named,
+                "interface_type_names": typed,
                 "interface_slot_owners": false,
                 "property_accessors": false,
                 "parameter_names": false,
@@ -261,8 +274,9 @@ impl MhyMetadata {
         check: &FingerprintCheck,
         level: &str,
         runtime: Option<&crate::il2cpp::mhy_runtime::MethodPointerStats>,
+        type_table: Option<(u64, u64)>,
     ) -> Result<PathBuf> {
-        let value = self.report(check, level, runtime);
+        let value = self.report(check, level, runtime, type_table);
         let text = serde_json::to_string_pretty(&value)
             .map_err(|e| Error::Other(format!("Cannot serialise MHY report: {e}")))?;
         let path = dir.join("metadata-report.json");
@@ -372,8 +386,10 @@ mod tests {
     fn report_carries_counts_and_capabilities() {
         let meta = MhyMetadata::new(fixture(), profile()).unwrap();
         let check = meta.profile.check_fingerprint(&meta.data, None);
-        let report = meta.report(&check, "report", None);
+        let report = meta.report(&check, "report", None, None);
         assert_eq!(report["format"], "mhy");
+        assert_eq!(report["capabilities"]["field_type_names"], false);
+        assert_eq!(report["il2cpp_type_table"]["status"], "not_loaded");
         assert_eq!(report["payload_base"], 16);
         assert_eq!(report["type_defs"], 2);
         assert_eq!(report["method_defs"], 1);

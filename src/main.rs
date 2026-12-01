@@ -627,6 +627,11 @@ fn run_mhy_stage(
         &check,
         level,
         method_pointers.as_ref().map(|mp| &mp.stats),
+        meta.profile
+            .runtime
+            .as_ref()
+            .and_then(|r| Some((r.type_table_va?, r.type_table_count?)))
+            .filter(|_| type_table.is_some()),
     )?;
     print_success(&format!(
         "Report written: {}",
