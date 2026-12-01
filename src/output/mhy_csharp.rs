@@ -10,7 +10,7 @@
 //! | field types | known for CLASS / VALUETYPE / OBJECT / primitives / generic parameters; PTR / ARRAY / SZARRAY / GENERICINST keep their kind only |
 //! | method entry VA | known (relocation-backed `methodPointers[]`) |
 //! | inheritance | **known for 83,463 of 86,629 typeDefs** (96.3%) — parent lane `+0x28` → `Il2CppType[]` → typeDef (design doc §0.13). 1,542 generic-instantiation parents stay `<genericinst>`, 1,624 types have no parent |
-//! | method return type / parameters | **unknown** — no verified lane |
+//! | method return type, parameter count/start, parameter types+names | **known** — lanes `+0x04` / `+0x08` / `+0x18` plus `parameter_defs` (design doc §0.15). Counts sum to exactly 530,105 = `parameter_defs.count` |
 //! | property accessors | **unknown** — attrs are constant across the table |
 //! | visibility / attributes / generic arguments | **unknown** |
 //!
@@ -120,6 +120,22 @@ fn write_header<W: Write>(
         counts.push_str(&format!(" / {} unresolved", parents.unresolved));
     }
     writeln!(out, "// parents : {counts}")?;
+    let check = input.decoder.parameter_lane_check()?;
+    let labels = if input.type_table.is_some() {
+        "return/parameter labels via Il2CppType[]"
+    } else {
+        "labels <unresolved>: Il2CppType[] not loaded"
+    };
+    writeln!(
+        out,
+        "// signs   : {} methods / {} parameters ({labels})",
+        check.methods, check.parameters
+    )?;
+    writeln!(
+        out,
+        "//           sum==parameter_defs:{} sentinel_mismatch:{} out_of_range:{}",
+        check.parameters == check.parameter_defs, check.sentinel_mismatches, check.out_of_range
+    )?;
     writeln!(out, "//")?;
     writeln!(
         out,
@@ -135,11 +151,15 @@ fn write_header<W: Write>(
     )?;
     writeln!(
         out,
-        "//             method entry VA (relocation-backed methodPointers[])."
+        "//             method entry VA (relocation-backed methodPointers[]);"
     )?;
     writeln!(
         out,
-        "// UNKNOWN   : method return type and parameters, property accessors, attributes,"
+        "//             method return type, parameter count/start, parameter types and names."
+    )?;
+    writeln!(
+        out,
+        "// UNKNOWN   : property accessors, attributes,"
     )?;
     writeln!(
         out,
@@ -240,22 +260,7 @@ fn write_type<W: Write>(
             let field = input.decoder.field_def(g)?;
             let placement = input.decoder.field_placement(def.index, local)?;
             let field_name = input.decoder.field_name(g)?.unwrap_or_default();
-            let (kind, type_name) = match input.type_table {
-                Some(table) => {
-                    resolve_type_label(table, input.decoder, input.types, field.type_index)
-                }
-                None => ("unresolved".to_string(), String::new()),
-            };
-            let type_label = if !type_name.is_empty() {
-                to_cs_type(&type_name)
-            } else if let Some(primitive) = primitive_cs(kind.as_str()) {
-                // The kind *is* the type for the primitives: no guessing involved.
-                primitive.to_string()
-            } else {
-                // ptr/array/szarray/genericinst: the element link is not in the
-                // image, so state the kind instead of inventing `object`.
-                format!("/*{kind}*/ object")
-            };
+            let (type_label, kind) = type_label(input, field.type_index);
             let modifiers = if placement.is_static { "static " } else { "" };
             writeln!(
                 out,
@@ -268,6 +273,7 @@ fn write_type<W: Write>(
     for m in 0..def.method_count {
         let g = def.method_start + m;
         let method_name = input.decoder.method_name(g)?.unwrap_or_default();
+        let signature = method_signature(input, g)?;
         // Entry VA only when the flat table is loaded; never invent one.
         let entry = input
             .method_pointers
@@ -286,12 +292,83 @@ fn write_type<W: Write>(
         };
         writeln!(
             out,
-            "    public {UNRESOLVED} {method_name}(); // g={g}, {entry_note}"
+            "    public {} {method_name}({}); // g={g}, {}, {entry_note}",
+            signature.return_type, signature.parameters, signature.note
         )?;
     }
 
     writeln!(out, "}}")?;
     Ok(())
+}
+
+/// `(label, kind)` of a member `type_index`.
+///
+/// The kind is the truth; the label is only a name when the record actually
+/// carries one. PTR / ARRAY / SZARRAY / GENERICINST keep the `/*kind*/ object`
+/// shape so no type is invented for them.
+fn type_label(input: &DumpCsInput<'_>, type_index: u32) -> (String, String) {
+    let (kind, type_name) = match input.type_table {
+        Some(table) => resolve_type_label(table, input.decoder, input.types, type_index),
+        None => ("unresolved".to_string(), String::new()),
+    };
+    let label = if !type_name.is_empty() {
+        to_cs_type(&type_name)
+    } else if let Some(primitive) = primitive_cs(kind.as_str()) {
+        // The kind *is* the type for the primitives: no guessing involved.
+        primitive.to_string()
+    } else if kind == "unresolved" {
+        UNRESOLVED.to_string()
+    } else {
+        // ptr/array/szarray/genericinst: the element link is not in the image,
+        // so state the kind instead of inventing `object`.
+        format!("/*{kind}*/ object")
+    };
+    (label, kind)
+}
+
+/// Rendered signature line pieces for one method id.
+struct SignatureLine {
+    return_type: String,
+    parameters: String,
+    note: String,
+}
+
+fn method_signature(input: &DumpCsInput<'_>, g: u32) -> Result<SignatureLine> {
+    let sig = input.decoder.method_signature(g)?;
+    let return_type = match sig.return_type_index {
+        Some(index) => type_label(input, index).0,
+        None => UNRESOLVED.to_string(),
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(start) = sig.parameter_start {
+        for j in 0..sig.parameter_count {
+            let def = input.decoder.parameter_def(start + u32::from(j))?;
+            let (label, _) = type_label(input, def.type_index);
+            let name = input
+                .decoder
+                .string_from_token(def.name_index)
+                .unwrap_or_default();
+            parts.push(if name.is_empty() {
+                label
+            } else {
+                format!("{label} {name}")
+            });
+        }
+    }
+    let note = if sig.parameter_count == 0 {
+        "params=0".to_string()
+    } else {
+        format!(
+            "params={}@{}",
+            sig.parameter_count,
+            sig.parameter_start.unwrap_or_default()
+        )
+    };
+    Ok(SignatureLine {
+        return_type,
+        parameters: parts.join(", "),
+        note,
+    })
 }
 
 /// C# spelling for the primitive `Il2CppType` kinds (kind name -> keyword).
@@ -425,8 +502,26 @@ mod tests {
             text.contains("// parents : 83463 typed / 1542 genericinst / 1624 no-parent (96.3% resolved)"),
             "parent header"
         );
-        assert!(text.contains("// KNOWN     : type/method/field names"));
-        assert!(text.contains("// UNKNOWN   : method return type and parameters"));
+        // Method signatures are decoded end to end: the Vector3 ctors carry
+        // their real float parameters, and Slerp its three Vector3/float ones.
+        assert!(text.contains("    public void .ctor(float x, float y, float z); // g=17852, params=3@22115"));
+        assert!(text.contains("    public void .ctor(float x, float y); // g=17853, params=2@22118"));
+        assert!(text.contains("    public void .cctor(); // g=17854, params=0"));
+        assert!(text.contains(
+            "    public UnityEngine.Vector3 Slerp(UnityEngine.Vector3 a, UnityEngine.Vector3 b, float t); // g=17855"
+        ));
+        assert!(
+            text.contains("// signs   : 715976 methods / 530105 parameters"),
+            "signature header"
+        );
+        assert!(text.contains("sum==parameter_defs:true sentinel_mismatch:0 out_of_range:0"));
+        assert!(
+            text.contains("// UNKNOWN   : property accessors, attributes,"),
+            "unknown header"
+        );
+        // No method may fall back to a placeholder return type: the lane covers
+        // every record in this build.
+        assert!(!text.contains("public <unresolved> "));
         assert!(!text.contains("inheritance (<unresolved>)"));
         // `<genericinst>` is only for generic parents: it must not swallow the
         // ordinary ones.

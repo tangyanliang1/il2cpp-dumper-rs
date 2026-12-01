@@ -167,9 +167,9 @@ struct Cli {
     mhy_method_pointers_bias: Option<u64>,
     /// Also write a `dump.cs` skeleton for the MHY backend. It contains only the
     /// facts this build exposes (names, per-type field offsets/static flags, field
-    /// types where resolvable, parent type, method entry VAs). Method signatures,
-    /// accessors, attributes and visibility stay marked `<unresolved>` because
-    /// their lanes are undecoded.
+    /// types where resolvable, parent type, method entry VAs, method return types
+    /// and parameters). Accessors, attributes and visibility stay marked
+    /// `<unresolved>` because their lanes are undecoded.
     #[arg(long = "mhy-dump-cs", help_heading = "Output")]
     mhy_dump_cs: bool,
     /// Print the metadata/binary sample fingerprint (SHA-256, sizes, ELF build
@@ -1078,9 +1078,9 @@ fn run_mhy_methods(
             style(path.display().to_string()).white().bold()
         ));
         print_warn(
-            "dump.cs is a skeleton: the parent type is decoded for most typeDefs (generic \
-             parents stay <genericinst>), but method signatures, property accessors, attributes \
-             and visibility are still marked unresolved, and field offsets are per-type metadata \
+            "dump.cs is a skeleton: parent type, method return type, parameter count/start, \
+             parameter types and names are decoded, but property accessors, attributes and \
+             visibility are still marked unresolved, and field offsets are per-type metadata \
              layout, not live-object offsets. It is not intended to compile.",
         );
     }

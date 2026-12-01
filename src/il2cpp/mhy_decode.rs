@@ -48,6 +48,12 @@ const MD_NAME_XOR: u32 = 0x034A_8B14;
 const MD_NAME_POS_MUL: u32 = 33_537;
 const MD_NAME_POS_ADD: u32 = 5_825_312;
 const MD_NAME_POS_XOR: u32 = 0x94_9235;
+/// `u32[+0x04]`: return type as an `Il2CppType` index (`0xFFFFFFFF` = no record).
+const MD_RET_TYPE_XOR: u32 = 0x3549_6468;
+/// `u32[+0x08]`: first parameter index; `- 0x11CB_...` sealed as a plain add.
+const MD_PARAM_START_SUB: u32 = 298_521_250;
+/// `u8[+0x18]`: parameter count, byte lane on the same `pos` mask, `+ 0x2B`.
+const MD_PARAM_COUNT_ADD: u32 = 0x2B;
 
 // --- fieldDef (8-byte record) ---------------------------------------------
 const FD_POS_MUL: u32 = -1_030_522_916i32 as u32; // -1030522916
@@ -118,6 +124,46 @@ pub struct MhyFieldDef {
 pub struct MhyParameterDef {
     pub type_index: u32,
     pub name_index: u32,
+}
+
+/// Signature-shaped fields of one `methodDef` record.
+///
+/// All three lanes come from `sub_46B2C2C` (`MethodInfo::Get`) and
+/// `sub_43608D8` (`MethodInfo::GetParameters`), not from a guessed layout:
+/// `+0x04` return type, `+0x08` first parameter, `+0x18` parameter count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MhyMethodSignature {
+    /// `Il2CppType` index of the return type; `None` for the `0xFFFFFFFF`
+    /// sentinel. This build gives every method a real record — including a
+    /// `void` one, so `None` is rare rather than a stand-in for `void`.
+    pub return_type_index: Option<u32>,
+    /// First parameter index; `None` exactly when `parameter_count == 0`.
+    pub parameter_start: Option<u32>,
+    pub parameter_count: u8,
+}
+
+/// Whole-table consistency of the parameter lanes.
+///
+/// The two independent invariants this build satisfies: the per-method counts
+/// sum to `parameter_defs.count`, and every method with zero parameters carries
+/// the `0xFFFFFFFF` start sentinel instead of a stale index.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ParameterLaneCheck {
+    pub methods: u64,
+    pub with_parameters: u64,
+    pub parameters: u64,
+    pub parameter_defs: u64,
+    pub sentinel_mismatches: u64,
+    pub out_of_range: u64,
+}
+
+impl ParameterLaneCheck {
+    /// True when the lanes partition `parameter_defs` exactly.
+    pub fn consistent(&self) -> bool {
+        self.parameters == self.parameter_defs
+            && self.sentinel_mismatches == 0
+            && self.out_of_range == 0
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,6 +398,74 @@ impl<'a> MhyDecoder<'a> {
 
     pub fn method_name(&self, m: u32) -> Result<Option<String>> {
         Ok(self.string_from_token(self.method_name_index(m)?))
+    }
+
+    /// The per-record `pos` mask every `methodDef` lane reuses.
+    fn method_pos(&self, m: u32) -> u32 {
+        MD_NAME_POS_MUL.wrapping_mul(m).wrapping_add(MD_NAME_POS_ADD) ^ MD_NAME_POS_XOR
+    }
+
+    /// `+0x04` / `+0x08` / `+0x18` of one `methodDef`.
+    pub fn method_signature(&self, m: u32) -> Result<MhyMethodSignature> {
+        let pos = self.method_pos(m);
+        let ret = (self.rec_u32("method_defs", m as u64, 4)? ^ MD_RET_TYPE_XOR).wrapping_sub(pos);
+        let start = self
+            .rec_u32("method_defs", m as u64, 8)?
+            .wrapping_sub(pos)
+            .wrapping_sub(MD_PARAM_START_SUB);
+        let count = self
+            .rec_u8("method_defs", m as u64, 0x18)?
+            .wrapping_add(MD_PARAM_COUNT_ADD as u8)
+            .wrapping_sub((pos & 0xFF) as u8);
+        Ok(MhyMethodSignature {
+            return_type_index: (ret != u32::MAX).then_some(ret),
+            parameter_start: (start != u32::MAX).then_some(start),
+            parameter_count: count,
+        })
+    }
+
+    /// Parameter `j` of method `m`, or `None` when the method has no such slot.
+    pub fn method_parameter(&self, m: u32, j: u8) -> Result<Option<MhyParameterDef>> {
+        let sig = self.method_signature(m)?;
+        let Some(start) = sig.parameter_start else {
+            return Ok(None);
+        };
+        if j >= sig.parameter_count {
+            return Ok(None);
+        }
+        Ok(Some(self.parameter_def(start + u32::from(j))?))
+    }
+
+    /// Walk the method table once and check the parameter lanes against
+    /// `parameter_defs`. Cheap enough (~716k records) to run on every dump.
+    pub fn parameter_lane_check(&self) -> Result<ParameterLaneCheck> {
+        let parameter_defs = self.parameter_count();
+        let total = self.method_count();
+        let mut check = ParameterLaneCheck {
+            parameter_defs,
+            ..ParameterLaneCheck::default()
+        };
+        for m in 0..total as u32 {
+            let sig = self.method_signature(m)?;
+            check.methods += 1;
+            check.parameters += u64::from(sig.parameter_count);
+            match (sig.parameter_count, sig.parameter_start) {
+                (0, None) => {}
+                (0, Some(_)) => check.sentinel_mismatches += 1,
+                (n, Some(start)) => {
+                    check.with_parameters += 1;
+                    if u64::from(start) + u64::from(n) > parameter_defs {
+                        check.out_of_range += 1;
+                    }
+                }
+                (_, None) => check.sentinel_mismatches += 1,
+            }
+        }
+        Ok(check)
+    }
+
+    pub fn parameter_count(&self) -> u64 {
+        self.meta.count("parameter_defs").unwrap_or(0)
     }
 
     pub fn method_count(&self) -> u64 {
@@ -655,6 +769,28 @@ mod tests {
         assert_eq!(dec.method_name_index(0).unwrap(), expected);
     }
 
+    #[test]
+    fn method_signature_lane_arithmetic() {
+        let dec = decode_fixture();
+        // All-zero record: return index = 0 ^ xor - pos, parameter start =
+        // 0 - pos - sub, count = 0 + 0x2B - (pos & 0xFF).
+        let pos = MD_NAME_POS_MUL.wrapping_mul(0).wrapping_add(MD_NAME_POS_ADD) ^ MD_NAME_POS_XOR;
+        let sig = dec.method_signature(0).unwrap();
+        assert_eq!(
+            sig.return_type_index,
+            Some((0u32 ^ MD_RET_TYPE_XOR).wrapping_sub(pos))
+        );
+        assert_eq!(
+            sig.parameter_start,
+            Some(0u32.wrapping_sub(pos).wrapping_sub(MD_PARAM_START_SUB))
+        );
+        assert_eq!(
+            sig.parameter_count,
+            (0u8).wrapping_add(MD_PARAM_COUNT_ADD as u8)
+                .wrapping_sub((pos & 0xFF) as u8)
+        );
+    }
+
     /// Real-sample checks against the documented acceptance samples.
     #[test]
     fn live_sample_acceptance_samples() {
@@ -730,5 +866,31 @@ mod tests {
         // the range agreement rather than a type index.
         assert_eq!(dec.type_def(owners[0]).unwrap().property_start, Some(0));
         assert!(owners.iter().all(|owner| *owner != u32::MAX));
+
+        // Method signature lanes, anchored on the hand-verified Vector3 ctors:
+        // g=17852 is `.ctor(float,float,float)` (3 parameters at 22115), g=17853
+        // is `.ctor(float,float)` (2 at 22118), g=17854 is `.cctor` (none).
+        let ctor3 = dec.method_signature(17_852).unwrap();
+        assert_eq!(ctor3.parameter_count, 3);
+        assert_eq!(ctor3.parameter_start, Some(22_115));
+        assert_eq!(ctor3.return_type_index, Some(420_826));
+        let ctor2 = dec.method_signature(17_853).unwrap();
+        assert_eq!(ctor2.parameter_count, 2);
+        assert_eq!(ctor2.parameter_start, Some(22_118));
+        let cctor = dec.method_signature(17_854).unwrap();
+        assert_eq!(cctor.parameter_count, 0);
+        assert_eq!(cctor.parameter_start, None);
+        // The three ctor parameters all resolve to the same `float` record.
+        let types: Vec<u32> = (0..3)
+            .map(|j| dec.method_parameter(17_852, j).unwrap().unwrap().type_index)
+            .collect();
+        assert_eq!(types, vec![613, 613, 613]);
+        // Whole-table lane invariant: counts partition parameter_defs exactly.
+        let check = dec.parameter_lane_check().unwrap();
+        assert!(check.consistent(), "{check:?}");
+        assert_eq!(check.parameters, 530_105);
+        assert_eq!(check.parameters, check.parameter_defs);
+        assert_eq!(check.sentinel_mismatches, 0);
+        assert_eq!(check.out_of_range, 0);
     }
 }

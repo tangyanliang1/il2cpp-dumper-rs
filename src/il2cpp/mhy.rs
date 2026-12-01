@@ -256,7 +256,9 @@ impl MhyMetadata {
                 "interface_type_names": typed,
                 "interface_slot_owners": false,
                 "property_accessors": false,
-                "parameter_names": false,
+                "parameter_names": named,
+                "method_return_types": typed,
+                "method_signatures": typed,
                 "parent_chain": typed,
                 "events": false,
                 "generic_arguments": false,
@@ -392,6 +394,9 @@ mod tests {
         // Parent resolution goes through the same `Il2CppType[]` array: without
         // it the chain stays unclaimed.
         assert_eq!(report["capabilities"]["parent_chain"], false);
+        // Signatures resolve their labels through the same array.
+        assert_eq!(report["capabilities"]["method_signatures"], false);
+        assert_eq!(report["capabilities"]["method_return_types"], false);
         assert_eq!(report["il2cpp_type_table"]["status"], "not_loaded");
         assert_eq!(report["payload_base"], 16);
         assert_eq!(report["type_defs"], 2);
