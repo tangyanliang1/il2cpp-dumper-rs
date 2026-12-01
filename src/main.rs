@@ -11,13 +11,18 @@ use indicatif::{ProgressBar, ProgressStyle};
 use il2cpp_dumper::config::{Config, MethodBodyMode};
 use il2cpp_dumper::error::Result;
 use il2cpp_dumper::executor::Il2CppExecutor;
-use il2cpp_dumper::formats::elf::Elf;
+use il2cpp_dumper::formats::elf::{Elf, elf_identity};
 use il2cpp_dumper::formats::macho::MachO;
 use il2cpp_dumper::formats::nso::Nso;
 use il2cpp_dumper::formats::pe::Pe;
 use il2cpp_dumper::formats::wasm::Wasm;
 use il2cpp_dumper::il2cpp::base::{Il2Cpp, VaSegment};
 use il2cpp_dumper::il2cpp::metadata::{Metadata, MetadataVariant};
+use il2cpp_dumper::il2cpp::mhy::{self, MhyMetadata};
+use il2cpp_dumper::il2cpp::mhy_decode::MhyDecoder;
+use il2cpp_dumper::il2cpp::mhy_profile::MhyProfile;
+use il2cpp_dumper::utils::sha256_hex;
+use std::io::{BufWriter, Write};
 use il2cpp_dumper::output::decompiler::Il2CppDecompiler;
 use il2cpp_dumper::output::struct_generator::StructGenerator;
 
@@ -116,6 +121,29 @@ struct Cli {
     /// detection misses it.
     #[arg(long = "codm", help_heading = "Container")]
     codm: bool,
+    /// Metadata container format. `auto` recognises the `MHY\0` magic and
+    /// requires `--mhy-profile`; `mhy` forces the MHY backend and never falls
+    /// back to a standard parser.
+    #[arg(
+        long = "metadata-format",
+        value_name = "FORMAT",
+        value_parser = ["auto", "standard", "codm", "mhy"],
+        help_heading = "Container"
+    )]
+    metadata_format: Option<String>,
+    /// MHY profile JSON (section table + sample fingerprint). Required for
+    /// MHY metadata; the profile is bound to the exact sample it was derived
+    /// from and is never reused silently for another build.
+    #[arg(long = "mhy-profile", value_name = "FILE", help_heading = "Container")]
+    mhy_profile: Option<String>,
+    /// MHY output level. Only `report` (P0: fingerprint + section table) is
+    /// implemented today.
+    #[arg(long = "mhy-output-level", value_name = "LEVEL", help_heading = "Output")]
+    mhy_output_level: Option<String>,
+    /// Print the metadata/binary sample fingerprint (SHA-256, sizes, ELF build
+    /// id, arch) and exit. Use it to bootstrap a new MHY profile.
+    #[arg(long = "mhy-print-fingerprint", help_heading = "Container")]
+    mhy_print_fingerprint: bool,
     /// Export thread-static / FieldRVA metadata (`static_metadata.json`, dump.cs annotations).
     #[arg(long = "dump-static-metadata", help_heading = "Output")]
     dump_static_metadata: bool,
@@ -288,6 +316,314 @@ fn print_detection(label: &str) {
         style(label).white().bold()
     );
 }
+
+/// Print the sample fingerprint that an MHY profile has to record.
+fn print_sample_fingerprint(metadata: &[u8], binary: &[u8]) {
+    println!();
+    println!(
+        "  {}",
+        style("─── Sample Fingerprint ────────────────").dim()
+    );
+    println!();
+
+    let metadata_sha = sha256_hex(metadata);
+    let binary_sha = sha256_hex(binary);
+    let identity = elf_identity(binary);
+
+    print_info("Metadata SHA-256", &metadata_sha);
+    print_info("Metadata size", &metadata.len().to_string());
+    print_info("Binary SHA-256", &binary_sha);
+    print_info("Binary size", &binary.len().to_string());
+    match &identity {
+        Some(identity) => {
+            print_info("ELF architecture", &identity.arch);
+            print_info(
+                "ELF build id",
+                identity.build_id.as_deref().unwrap_or("<none>"),
+            );
+        }
+        None => print_warn("Binary is not a readable ELF image (no build id / arch)."),
+    }
+
+    let fingerprint = serde_json::json!({
+        "metadata_sha256": metadata_sha,
+        "metadata_size": metadata.len() as u64,
+        "binary_sha256": binary_sha,
+        "binary_size": binary.len() as u64,
+        "elf_build_id": identity.as_ref().and_then(|i| i.build_id.clone()),
+        "arch": identity.as_ref().map(|i| i.arch.clone()),
+    });
+    println!();
+    println!(
+        "  {}",
+        style("Copy into the profile's \"fingerprint\" block:").dim()
+    );
+    println!(
+        "{}",
+        style(serde_json::to_string_pretty(&fingerprint).unwrap_or_default()).cyan()
+    );
+    println!();
+}
+
+/// P0 MHY stage: verify the sample fingerprint, bounds-check the profile
+/// sections and write `metadata-report.json`. Standard parsing never runs.
+fn run_mhy_stage(
+    output_dir: &str,
+    metadata_bytes: Vec<u8>,
+    binary_bytes: &[u8],
+    binary_path: &str,
+    metadata_path: &str,
+    profile_path: &std::path::Path,
+    level: &str,
+) -> Result<()> {
+    println!();
+    println!(
+        "  {}",
+        style("─── MHY Metadata Backend (P0) ─────────").dim()
+    );
+    println!();
+
+    let sp = spinner("Loading MHY profile...");
+    let profile = MhyProfile::load(profile_path)?;
+    sp.finish_and_clear();
+    print_success(&format!(
+        "MHY profile: {} ({})",
+        style(&profile.name).white().bold(),
+        style(profile_path.display().to_string()).dim()
+    ));
+
+    print_info("Metadata", metadata_path);
+    print_info("Binary", binary_path);
+
+    let check = profile.check_fingerprint(&metadata_bytes, Some(binary_bytes));
+    for label in &check.checked {
+        print_info("Fingerprint check", label);
+    }
+    if !check.is_match() {
+        return Err(il2cpp_dumper::error::Error::InvalidMetadata(format!(
+            "Sample fingerprint does not match MHY profile '{}'; refusing to parse:\n  - {}",
+            profile.name,
+            check.mismatches.join("\n  - ")
+        )));
+    }
+    print_success("Sample fingerprint matches profile");
+
+    if let Some(sha) = &check.metadata_sha256 {
+        print_info("Metadata SHA-256", &sha[..sha.len().min(16)]);
+    }
+    if let Some(id) = &check.elf_build_id {
+        print_info("ELF build id", id);
+    }
+
+    let meta = MhyMetadata::new(metadata_bytes, profile)?;
+    print_info(
+        "Payload base",
+        &format!("0x{:X} ({})", meta.payload_base, meta.payload_base),
+    );
+    print_info("File size", &format_file_size(meta.file_len));
+    for line in mhy::summary_lines(&meta) {
+        print_info("Section", &line);
+    }
+    for warning in &meta.warnings {
+        print_warn(warning);
+    }
+
+    println!();
+    println!(
+        "  {}",
+        style("─── Output Generation ─────────────────").dim()
+    );
+    println!();
+    let report_path = meta.write_report(std::path::Path::new(output_dir), &check, level)?;
+    print_success(&format!(
+        "Report written: {}",
+        style(report_path.display().to_string()).white().bold()
+    ));
+
+    if level == "methods" {
+        run_mhy_methods(&meta, std::path::Path::new(output_dir))?;
+    } else {
+        print_warn(
+            "P0 only: type/method/field names, field layout and runtime method pointers are \
+             not decoded yet (use --mhy-output-level methods for P1 names).",
+        );
+    }
+    println!();
+    Ok(())
+}
+
+/// P1 outputs: type-index.tsv, method-index.tsv, field-index.tsv.
+fn run_mhy_methods(meta: &MhyMetadata, dir: &std::path::Path) -> Result<()> {
+    let decoder = MhyDecoder::new(meta);
+
+    let sp = spinner("Decoding typeDefs...");
+    let type_count = decoder.type_count();
+    let mut types = Vec::with_capacity(type_count as usize);
+    let mut type_name_failures = 0u64;
+    for t in 0..type_count as u32 {
+        let def = decoder.type_def(t)?;
+        if def.name.is_none() {
+            type_name_failures += 1;
+        }
+        types.push(def);
+    }
+    sp.finish_and_clear();
+
+    let type_path = dir.join("type-index.tsv");
+    {
+        let mut out = BufWriter::new(fs::File::create(&type_path)?);
+        writeln!(
+            out,
+            "type_def\tname\tnamespace\tfield_start\tfield_count\tmethod_start\tmethod_count\tproperty_start\tproperty_count"
+        )?;
+        for def in &types {
+            writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                def.index,
+                tsv_field(def.name.as_deref().unwrap_or("")),
+                tsv_field(def.namespace.as_deref().unwrap_or("")),
+                def.field_start
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                def.field_count,
+                def.method_start,
+                def.method_count,
+                def.property_start
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                def.property_count,
+            )?;
+        }
+    }
+    print_success(&format!(
+        "Type index: {} ({} name failures)",
+        style(type_path.display().to_string()).white().bold(),
+        type_name_failures
+    ));
+
+    let sp = spinner("Building method ownership...");
+    let owners = decoder.method_owner_map()?;
+    sp.finish_and_clear();
+
+    let method_count = decoder.method_count();
+    let method_path = dir.join("method-index.tsv");
+    let mut method_name_failures = 0u64;
+    {
+        let mut out = BufWriter::new(fs::File::create(&method_path)?);
+        writeln!(out, "method_id\ttype_def\ttype_name\tmethod_name")?;
+        for m in 0..method_count as u32 {
+            let owner = owners[m as usize];
+            let type_name = if owner == u32::MAX {
+                String::new()
+            } else {
+                types
+                    .get(owner as usize)
+                    .map(|def| def.display_name())
+                    .unwrap_or_default()
+            };
+            match decoder.method_name(m)? {
+                Some(name) => writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}",
+                    m,
+                    if owner == u32::MAX {
+                        "-".to_string()
+                    } else {
+                        owner.to_string()
+                    },
+                    tsv_field(&type_name),
+                    tsv_field(&name)
+                )?,
+                None => {
+                    method_name_failures += 1;
+                    writeln!(
+                        out,
+                        "{}\t{}\t{}\t",
+                        m,
+                        if owner == u32::MAX {
+                            "-".to_string()
+                        } else {
+                            owner.to_string()
+                        },
+                        tsv_field(&type_name)
+                    )?;
+                }
+            }
+        }
+    }
+    print_success(&format!(
+        "Method index: {} ({} name failures)",
+        style(method_path.display().to_string()).white().bold(),
+        method_name_failures
+    ));
+
+    let sp = spinner("Decoding fields and layout...");
+    let field_path = dir.join("field-index.tsv");
+    let mut field_rows = 0u64;
+    let mut field_name_failures = 0u64;
+    {
+        let mut out = BufWriter::new(fs::File::create(&field_path)?);
+        writeln!(
+            out,
+            "type_def\ttype_name\tglobal_field_id\tlocal\tfield_name\ttype_index\toffset\toffset_kind\tstatic\tdefault_flag\tconfidence"
+        )?;
+        for def in &types {
+            let Some(start) = def.field_start else {
+                continue;
+            };
+            for local in 0..def.field_count {
+                let g = start + local;
+                let field = decoder.field_def(g)?;
+                let placement = decoder.field_placement(def.index, local)?;
+                let name = decoder.string_from_token(field.name_index);
+                if name.is_none() {
+                    field_name_failures += 1;
+                }
+                writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}\t{}\t{}\t0x{:X}\tmhy_type_local\t{}\t{}\t{}",
+                    def.index,
+                    tsv_field(&def.display_name()),
+                    g,
+                    local,
+                    tsv_field(name.as_deref().unwrap_or("")),
+                    field.type_index,
+                    placement.offset,
+                    placement.is_static,
+                    placement.has_default,
+                    if name.is_some() { "0.99" } else { "0.0" },
+                )?;
+                field_rows += 1;
+            }
+        }
+    }
+    print_success(&format!(
+        "Field index: {} ({} fields, {} name failures)",
+        style(field_path.display().to_string()).white().bold(),
+        field_rows,
+        field_name_failures
+    ));
+    print_warn(
+        "Field offsets are per-type metadata layout (offset_kind=mhy_type_local): they are not \
+         live-object offsets after inheritance expansion, and type_index needs the runtime \
+         Il2CppType table (P2) to become a type name.",
+    );
+    Ok(())
+}
+
+/// TSV/CSV cell sanitiser: identifiers in this sample include obfuscated names
+/// but must still never break the column layout.
+fn tsv_field(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| match c {
+            '\t' | '\n' | '\r' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
 
 fn read_magic_u32(data: &[u8]) -> u32 {
     if data.len() < 4 {
@@ -1706,6 +2042,9 @@ fn run() -> Result<()> {
     if cli.codm {
         config.codm = true;
     }
+    if cli.metadata_format.as_deref() == Some("codm") {
+        config.codm = true;
+    }
     if cli.dump_static_metadata {
         config.dump_static_field_metadata = true;
     }
@@ -1807,6 +2146,51 @@ fn run() -> Result<()> {
     ));
 
     let metadata_magic = read_magic_u32(&metadata_bytes);
+
+    // MHY custom metadata is dispatched here, *before* the standard magic
+    // check and the decryption heuristics: it has its own magic, its own
+    // section table (baked into the binary) and its own record layouts, and it
+    // must never be rewritten into a standard file or handed to the standard
+    // parser.
+    let requested_format = cli.metadata_format.as_deref().unwrap_or("auto");
+    let mhy_magic = mhy::looks_like_mhy(&metadata_bytes);
+
+    if cli.mhy_print_fingerprint {
+        print_sample_fingerprint(&metadata_bytes, &il2cpp_bytes);
+        return Ok(());
+    }
+
+    if requested_format == "mhy" || (requested_format == "auto" && mhy_magic) {
+        let profile_path = cli.mhy_profile.as_deref().ok_or_else(|| {
+            il2cpp_dumper::error::Error::InvalidMetadata(
+                "MHY metadata detected (magic 'MHY\\0') but no --mhy-profile was given. \
+                 The MHY section table is not stored in the metadata file, so a profile \
+                 bound to this sample is required (see \
+                 genshin_env/analysis/metadata/profiles/). Use --mhy-print-fingerprint on \
+                 the sample to collect the hashes a new profile must record."
+                    .into(),
+            )
+        })?;
+        let level = cli.mhy_output_level.as_deref().unwrap_or("report");
+        if level != "report" && level != "methods" {
+            return Err(il2cpp_dumper::error::Error::Other(format!(
+                "--mhy-output-level {level} is not implemented yet: 'report' (P0 fingerprint + \
+                 section table) and 'methods' (P1 type/method/field names + field layout) exist. \
+                 'full' additionally needs the P2 runtime method pointers."
+            )));
+        }
+        run_mhy_stage(
+            &output_dir,
+            metadata_bytes,
+            &il2cpp_bytes,
+            &il2cpp_binary_path,
+            &metadata_path,
+            std::path::Path::new(profile_path),
+            level,
+        )?;
+        return Ok(());
+    }
+
     if metadata_magic != MAGIC_METADATA {
         match try_decrypt_metadata(&mut metadata_bytes) {
             Some(scheme) => {

@@ -4,6 +4,9 @@ pub mod enums;
 pub mod field_layout;
 pub mod layout;
 pub mod metadata;
+pub mod mhy;
+pub mod mhy_decode;
+pub mod mhy_profile;
 pub mod structures;
 
 pub use base::{

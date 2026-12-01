@@ -1,0 +1,612 @@
+//! MHY record decoding: string tokens, typeDef / methodDef / fieldDef /
+//! parameterDef / propertyDef, and the field-layout table.
+//!
+//! Every constant here is a *current-sample* formula taken from
+//! `genshin_env/analysis/metadata/README.md` (§3) and cross-checked against
+//! `decrypt.py --self-test` on 2026-12-01. They are not general IL2CPP
+//! semantics: nothing is reused across builds without a new profile.
+//!
+//! Layout knowledge still comes from the profile (section offsets); this
+//! module only knows how to interpret a record inside a section.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use crate::error::{Error, Result};
+
+use super::mhy::{MhyMetadata, MhySectionBounds};
+
+// --- String pool keystream -------------------------------------------------
+// w[0] = (A*off + B) ^ K ; w[k] = w[0] + k*D   (mod 2^64), per 8-byte block.
+const KS_A: u64 = 0x501A4B7139B5E5C7;
+const KS_B: u64 = 0x37638FE90DA2135A;
+const KS_K: u64 = 0x2B1F64BE4A01AD20;
+const KS_D: u64 = 0x4B068C610B90C597;
+
+/// `0xFFFFFFFF` marks "no name" everywhere in the metadata.
+pub const NO_INDEX: u32 = 0xFFFF_FFFF;
+
+// --- typeDef lanes (70-byte record) ---------------------------------------
+const TD_NAME_XOR: u32 = 0x1B5B_7CA0; // u32[+0x18] ^ this
+const TD_NS_ADD: u32 = 185_764_515; // u32[+0x24] - this
+const TD_FIELD_START_XOR: u32 = 0x2B8B_B2E0; // u32[+0x08] ^ this
+const TD_FIELD_COUNT_ADD: u32 = 18_423; // (u16[+0x3C] + this) & 0xFFFF
+const TD_METHOD_START_ADD: u32 = 0x1D6C_27D1; // u32[+0x0C] - this
+const TD_METHOD_COUNT_XOR: u16 = 0x496D; // u16[+0x38] ^ this
+const TD_PROP_START_XOR: u32 = 0x5EE7_481D; // u32[+0x14] ^ this
+const TD_PROP_COUNT_ADD: u32 = 79; // (u8[+0x44] + this) & 0xFF
+const TD_IFACES_START_SUB: u16 = 7_787; // (u16[+0x30] - this) & 0xFFFF
+const TD_IFACES_COUNT_ADD: u8 = 87; // (u8[+0x43] + this) & 0xFF
+const TD_IFACE_OFF_START_SUB: u16 = 12_604; // (u16[+0x32] - this) & 0xFFFF
+const TD_IFACE_OFF_COUNT_SUB: u8 = 116; // (u8[+0x42] - this) & 0xFF
+
+// --- methodDef (26-byte record) -------------------------------------------
+const MD_NAME_XOR: u32 = 0x034A_8B14;
+const MD_NAME_POS_MUL: u32 = 33_537;
+const MD_NAME_POS_ADD: u32 = 5_825_312;
+const MD_NAME_POS_XOR: u32 = 0x94_9235;
+
+// --- fieldDef (8-byte record) ---------------------------------------------
+const FD_POS_MUL: u32 = -1_030_522_916i32 as u32; // -1030522916
+const FD_POS_XOR: u32 = 0x23AB73;
+const FD_POS_ADD: u32 = 5_900_424;
+const FD_TYPE_XOR: u32 = 0x1AFE_363D;
+const FD_NAME_XOR: u32 = 0x3FA2_3849;
+
+// --- parameterDef (8-byte record) -----------------------------------------
+const PD_POS_MUL: u32 = 19_912;
+const PD_POS_ADD: u32 = 1_418_469;
+const PD_POS_XOR: u32 = 0x45_49B2;
+const PD_TYPE_XOR: u32 = 0x4D7E_2EB7;
+const PD_NAME_XOR: u32 = 0x12AC_FB9C;
+
+// --- propertyDef (10-byte record) -----------------------------------------
+const PR_POS_MUL: u32 = 1_622_094_116;
+const PR_POS_ADD: u32 = 4_351_616;
+const PR_NAME_XOR: u32 = 0x66A7_1EBE;
+const PR_ATTR_XOR: u16 = 0x6B10;
+const PR_GETTER_ADD: u16 = 32_437;
+const PR_SETTER_XOR: u16 = 0xB3FC;
+
+/// One decoded typeDef record. Fields that cannot be recovered are `None`
+/// rather than fabricated values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MhyTypeDef {
+    pub index: u32,
+    pub name: Option<String>,
+    pub namespace: Option<String>,
+    /// First global field id, or `None` when the type has no fields.
+    pub field_start: Option<u32>,
+    pub field_count: u32,
+    pub method_start: u32,
+    pub method_count: u32,
+    pub property_start: Option<u32>,
+    pub property_count: u32,
+    pub interfaces_start: u32,
+    pub interfaces_count: u32,
+    pub interface_offsets_start: u32,
+    pub interface_offsets_count: u32,
+}
+
+impl MhyTypeDef {
+    /// `Namespace.Name` when a namespace exists, `Name` otherwise.
+    pub fn display_name(&self) -> String {
+        match (&self.namespace, &self.name) {
+            (Some(ns), Some(name)) if !ns.is_empty() => format!("{ns}.{name}"),
+            (_, Some(name)) => name.clone(),
+            (Some(ns), None) if !ns.is_empty() => ns.clone(),
+            _ => String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MhyFieldDef {
+    pub type_index: u32,
+    pub name_index: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MhyParameterDef {
+    pub type_index: u32,
+    pub name_index: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MhyPropertyDef {
+    pub name_index: u32,
+    pub attrs: u16,
+    pub getter: Option<u16>,
+    pub setter: Option<u16>,
+}
+
+/// One field slot from the layout table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MhyFieldPlacement {
+    /// Offset inside the type's own metadata layout. It is *not* a live-object
+    /// offset after inheritance expansion; report it as `mhy_type_local`.
+    pub offset: u32,
+    pub is_static: bool,
+    pub has_default: bool,
+}
+
+/// Decoder over a bounds-checked [`MhyMetadata`].
+pub struct MhyDecoder<'a> {
+    meta: &'a MhyMetadata,
+    string_cache: RefCell<HashMap<(u32, u32), Option<String>>>,
+}
+
+impl<'a> MhyDecoder<'a> {
+    pub fn new(meta: &'a MhyMetadata) -> Self {
+        Self {
+            meta,
+            string_cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    pub fn metadata(&self) -> &'a MhyMetadata {
+        self.meta
+    }
+
+    // -------------------------------------------------------------- reading
+    fn section(&self, name: &str) -> Result<&MhySectionBounds> {
+        self.meta.section(name).ok_or_else(|| {
+            Error::InvalidMetadata(format!(
+                "MHY profile '{}' does not declare section '{name}', which this decode step needs",
+                self.meta.profile.name
+            ))
+        })
+    }
+
+    fn record_offset(
+        &self,
+        section: &MhySectionBounds,
+        index: u64,
+        add: u64,
+        width: u64,
+    ) -> Result<u64> {
+        if index >= section.count {
+            return Err(Error::InvalidMetadata(format!(
+                "MHY section '{}' has {} records; record {index} is out of range",
+                section.name, section.count
+            )));
+        }
+        if add + width > section.stride {
+            return Err(Error::InvalidMetadata(format!(
+                "MHY section '{}' stride {} is too small for field +0x{add:X} (width {width})",
+                section.name, section.stride
+            )));
+        }
+        Ok(section.offset + index * section.stride + add)
+    }
+
+    fn rec_u8(&self, name: &str, index: u64, add: u64) -> Result<u8> {
+        let section = self.section(name)?;
+        let rel = self.record_offset(section, index, add, 1)?;
+        let bytes = self.meta.payload_slice(rel, 1).ok_or_else(|| {
+            Error::InvalidMetadata(format!("MHY section '{name}' read past end of file"))
+        })?;
+        Ok(bytes[0])
+    }
+
+    fn rec_u16(&self, name: &str, index: u64, add: u64) -> Result<u16> {
+        let section = self.section(name)?;
+        let rel = self.record_offset(section, index, add, 2)?;
+        let bytes = self.meta.payload_slice(rel, 2).ok_or_else(|| {
+            Error::InvalidMetadata(format!("MHY section '{name}' read past end of file"))
+        })?;
+        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn rec_u32(&self, name: &str, index: u64, add: u64) -> Result<u32> {
+        let section = self.section(name)?;
+        let rel = self.record_offset(section, index, add, 4)?;
+        let bytes = self.meta.payload_slice(rel, 4).ok_or_else(|| {
+            Error::InvalidMetadata(format!("MHY section '{name}' read past end of file"))
+        })?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    // --------------------------------------------------------------- strings
+    /// Decode a `(length << 24) | pool_offset` token.
+    ///
+    /// Returns `None` for the `0xFFFFFFFF` sentinel, an empty length, or a
+    /// token pointing outside the pool. Bulk dumps count those instead of
+    /// aborting (the historical rate is ~99.6 % decodable).
+    pub fn string_from_token(&self, token: u32) -> Option<String> {
+        if token == NO_INDEX {
+            return None;
+        }
+        let length = token >> 24;
+        let offset = token & 0x00FF_FFFF;
+        if length == 0 {
+            return None;
+        }
+
+        if let Some(hit) = self.string_cache.borrow().get(&(offset, length)) {
+            return hit.clone();
+        }
+
+        let decoded = self.decrypt_string(offset, length);
+        self.string_cache
+            .borrow_mut()
+            .insert((offset, length), decoded.clone());
+        decoded
+    }
+
+    fn decrypt_string(&self, offset: u32, length: u32) -> Option<String> {
+        let pool = self.meta.profile.pool("string_pool")?;
+        // The keystream is applied per 8-byte block, so the read must cover
+        // the padded length even though only `length` bytes are kept.
+        let blocks = length.div_ceil(8) as u64;
+        let padded = blocks * 8;
+        if (offset as u64).checked_add(padded)? > pool.size {
+            return None;
+        }
+        let cipher = self.meta.payload_slice(pool.offset + offset as u64, padded)?;
+
+        let seed = KS_A
+            .wrapping_mul(offset as u64)
+            .wrapping_add(KS_B);
+        let mut keystream = seed ^ KS_K;
+
+        let mut plain = Vec::with_capacity(length as usize);
+        for block in 0..blocks {
+            if block > 0 {
+                keystream = keystream.wrapping_add(KS_D);
+            }
+            let start = (block * 8) as usize;
+            for i in 0..8usize {
+                if plain.len() == length as usize {
+                    break;
+                }
+                let byte = cipher[start + i] ^ ((keystream >> (8 * i)) & 0xFF) as u8;
+                plain.push(byte);
+            }
+        }
+
+        Some(String::from_utf8_lossy(&plain).into_owned())
+    }
+
+    // --------------------------------------------------------------- typeDef
+    pub fn type_def(&self, t: u32) -> Result<MhyTypeDef> {
+        let rec = t as u64;
+
+        let name_index = self.rec_u32("type_defs", rec, 0x18)? ^ TD_NAME_XOR;
+        let namespace_index = self
+            .rec_u32("type_defs", rec, 0x24)?
+            .wrapping_sub(TD_NS_ADD);
+
+        let field_start_raw = self.rec_u32("type_defs", rec, 0x08)? ^ TD_FIELD_START_XOR;
+        let field_start = (field_start_raw != NO_INDEX).then_some(field_start_raw);
+        let field_count =
+            (self.rec_u16("type_defs", rec, 0x3C)? as u32).wrapping_add(TD_FIELD_COUNT_ADD) & 0xFFFF;
+
+        let method_start = self
+            .rec_u32("type_defs", rec, 0x0C)?
+            .wrapping_sub(TD_METHOD_START_ADD);
+        let method_count = (self.rec_u16("type_defs", rec, 0x38)? ^ TD_METHOD_COUNT_XOR) as u32;
+
+        let property_start_raw = self.rec_u32("type_defs", rec, 0x14)? ^ TD_PROP_START_XOR;
+        let property_start = (property_start_raw != NO_INDEX).then_some(property_start_raw);
+        let property_count =
+            (self.rec_u8("type_defs", rec, 0x44)? as u32).wrapping_add(TD_PROP_COUNT_ADD) & 0xFF;
+
+        let interfaces_start = (self.rec_u16("type_defs", rec, 0x30)? as u32)
+            .wrapping_sub(TD_IFACES_START_SUB as u32)
+            & 0xFFFF;
+        let interfaces_count =
+            (self.rec_u8("type_defs", rec, 0x43)? as u32).wrapping_add(TD_IFACES_COUNT_ADD as u32)
+                & 0xFF;
+
+        let interface_offsets_start = (self.rec_u16("type_defs", rec, 0x32)? as u32)
+            .wrapping_sub(TD_IFACE_OFF_START_SUB as u32)
+            & 0xFFFF;
+        let interface_offsets_count = (self.rec_u8("type_defs", rec, 0x42)? as u32)
+            .wrapping_sub(TD_IFACE_OFF_COUNT_SUB as u32)
+            & 0xFF;
+
+        Ok(MhyTypeDef {
+            index: t,
+            name: self.string_from_token(name_index),
+            namespace: self.string_from_token(namespace_index),
+            field_start,
+            field_count,
+            method_start,
+            method_count,
+            property_start,
+            property_count,
+            interfaces_start,
+            interfaces_count,
+            interface_offsets_start,
+            interface_offsets_count,
+        })
+    }
+
+    pub fn type_count(&self) -> u64 {
+        self.meta.count("type_defs").unwrap_or(0)
+    }
+
+    // ------------------------------------------------------------- methodDef
+    pub fn method_name_index(&self, m: u32) -> Result<u32> {
+        let raw = self.rec_u32("method_defs", m as u64, 0)? ^ MD_NAME_XOR;
+        let pos = MD_NAME_POS_MUL
+            .wrapping_mul(m)
+            .wrapping_add(MD_NAME_POS_ADD)
+            ^ MD_NAME_POS_XOR;
+        Ok(raw.wrapping_sub(pos))
+    }
+
+    pub fn method_name(&self, m: u32) -> Result<Option<String>> {
+        Ok(self.string_from_token(self.method_name_index(m)?))
+    }
+
+    pub fn method_count(&self) -> u64 {
+        self.meta.count("method_defs").unwrap_or(0)
+    }
+
+    /// Map every global method id to its declaring typeDef, by walking the
+    /// typeDef method ranges once (prefix sums are exact for this profile).
+    pub fn method_owner_map(&self) -> Result<Vec<u32>> {
+        let total = self.method_count();
+        let mut owners = vec![u32::MAX; total as usize];
+        let mut gaps = 0usize;
+        for t in 0..self.type_count() as u32 {
+            let def = self.type_def(t)?;
+            if def.method_count == 0 {
+                continue;
+            }
+            let start = def.method_start as u64;
+            let end = start + def.method_count as u64;
+            if end > total {
+                return Err(Error::InvalidMetadata(format!(
+                    "typeDef {t} declares methods {start}..{end} but the method table has {total} \
+                     records; profile and metadata disagree"
+                )));
+            }
+            for slot in &mut owners[start as usize..end as usize] {
+                if *slot == u32::MAX {
+                    *slot = t;
+                } else {
+                    gaps += 1;
+                }
+            }
+        }
+        if gaps > 0 {
+            // Shared ranges would mean overlapping typeDef method ranges; the
+            // current sample has none, so treat it as a profile inconsistency.
+            return Err(Error::InvalidMetadata(format!(
+                "method ranges overlap at {gaps} slot(s); refusing to guess owners"
+            )));
+        }
+        Ok(owners)
+    }
+
+    // -------------------------------------------------------------- fieldDef
+    pub fn field_def(&self, g: u32) -> Result<MhyFieldDef> {
+        let pos = FD_POS_MUL.wrapping_mul(g) ^ FD_POS_XOR;
+        let pos = pos.wrapping_add(FD_POS_ADD);
+        let type_index = self.rec_u32("field_defs", g as u64, 0)? ^ pos ^ FD_TYPE_XOR;
+        let name_index = self.rec_u32("field_defs", g as u64, 4)? ^ FD_NAME_XOR ^ pos;
+        Ok(MhyFieldDef {
+            type_index,
+            name_index,
+        })
+    }
+
+    pub fn field_name(&self, g: u32) -> Result<Option<String>> {
+        Ok(self.string_from_token(self.field_def(g)?.name_index))
+    }
+
+    pub fn field_count(&self) -> u64 {
+        self.meta.count("field_defs").unwrap_or(0)
+    }
+
+    // ----------------------------------------------------------- parameterDef
+    pub fn parameter_def(&self, p: u32) -> Result<MhyParameterDef> {
+        let pos = PD_POS_MUL.wrapping_mul(p).wrapping_add(PD_POS_ADD) ^ PD_POS_XOR;
+        let type_index = (self.rec_u32("parameter_defs", p as u64, 0)? ^ PD_TYPE_XOR)
+            .wrapping_sub(pos);
+        let name_index = (self.rec_u32("parameter_defs", p as u64, 4)? ^ PD_NAME_XOR)
+            .wrapping_sub(pos);
+        Ok(MhyParameterDef {
+            type_index,
+            name_index,
+        })
+    }
+
+    // ------------------------------------------------------------ propertyDef
+    pub fn property_def(&self, g: u32) -> Result<MhyPropertyDef> {
+        let pos = PR_POS_MUL.wrapping_mul(g).wrapping_add(PR_POS_ADD);
+        let low = (pos & 0xFFFF) as u16;
+        let name_index = self.rec_u32("property_defs", g as u64, 0)? ^ pos ^ PR_NAME_XOR;
+        let attrs = self.rec_u16("property_defs", g as u64, 4)? ^ low ^ PR_ATTR_XOR;
+        let getter_raw = self.rec_u16("property_defs", g as u64, 6)?;
+        let setter_raw = self.rec_u16("property_defs", g as u64, 8)?;
+        Ok(MhyPropertyDef {
+            name_index,
+            attrs,
+            getter: (getter_raw != 0xFFFF)
+                .then_some(getter_raw.wrapping_add(PR_GETTER_ADD) ^ low),
+            setter: (setter_raw != 0xFFFF).then_some(setter_raw ^ low ^ PR_SETTER_XOR),
+        })
+    }
+
+    // ------------------------------------------------------------- field layout
+    /// Layout group of a typeDef (index into the 12-byte layout-group table).
+    pub fn layout_group(&self, t: u32) -> Result<u32> {
+        self.rec_u32("field_layout_index", t as u64, 0)
+    }
+
+    /// Offset of the type's first layout entry inside `field_layout_entries`.
+    pub fn layout_start(&self, group: u32) -> Result<u32> {
+        let pool = self.meta.profile.pool("field_layout_groups").ok_or_else(|| {
+            Error::InvalidMetadata(
+                "MHY profile does not declare the 'field_layout_groups' pool".into(),
+            )
+        })?;
+        let rel = (group as u64)
+            .checked_mul(12)
+            .and_then(|v| v.checked_add(8))
+            .ok_or_else(|| Error::InvalidMetadata("layout group index overflow".into()))?;
+        let bytes = self
+            .meta
+            .payload_slice(pool.offset + rel, 4)
+            .ok_or_else(|| {
+                Error::InvalidMetadata(format!(
+                    "layout group {group} points outside the 'field_layout_groups' pool"
+                ))
+            })?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    /// Placement of field `local` of typeDef `t`.
+    pub fn field_placement(&self, t: u32, local: u32) -> Result<MhyFieldPlacement> {
+        let group = self.layout_group(t)?;
+        let start = self.layout_start(group)?;
+        let index = start
+            .checked_add(local)
+            .ok_or_else(|| Error::InvalidMetadata("field layout index overflow".into()))?;
+        let raw = self.rec_u32("field_layout_entries", index as u64, 0)?;
+        Ok(MhyFieldPlacement {
+            offset: raw & 0x00FF_FFFF,
+            is_static: raw & 0x0200_0000 != 0,
+            has_default: raw & 0x0100_0000 != 0,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::il2cpp::mhy_profile::MhyProfile;
+
+    const PROFILE: &str = r#"{
+        "name": "decode-fixture",
+        "metadata_magic": "4D485900",
+        "payload_base": 16,
+        "sections": {
+            "type_defs": {"offset": 0, "stride": 70, "count": 1},
+            "method_defs": {"offset": 70, "stride": 26, "count": 1},
+            "field_defs": {"offset": 96, "stride": 8, "count": 1},
+            "field_layout_index": {"offset": 104, "stride": 4, "count": 1},
+            "field_layout_entries": {"offset": 108, "stride": 4, "count": 1}
+        },
+        "pools": {
+            "string_pool": {"offset": 112, "size": 8},
+            "field_layout_groups": {"offset": 120, "size": 12}
+        }
+    }"#;
+
+    fn fixture_data(mut type_def: [u8; 70]) -> Vec<u8> {
+        // payload base 16; rel layout: typeDef 0..70, methodDef 70..96,
+        // fieldDef 96..104, layout index 104..108, layout entries 108..112,
+        // string pool 112..120, layout groups 120..132.
+        const BASE: usize = 16;
+        const TOTAL: usize = BASE + 132;
+        let mut data = vec![0u8; TOTAL];
+        data[..4].copy_from_slice(b"MHY\0");
+
+        // name token 0x08000000 = length 8, offset 0. The pool bytes are
+        // zero, so decoding yields garbage; this fixture tests lane
+        // arithmetic, not decryption (the live test covers that).
+        type_def[0x18..0x1C].copy_from_slice(&(0x0800_0000u32 ^ TD_NAME_XOR).to_le_bytes());
+        type_def[0x08..0x0C].copy_from_slice(&(0u32 ^ TD_FIELD_START_XOR).to_le_bytes());
+        type_def[0x3C..0x3E]
+            .copy_from_slice(&(1u16.wrapping_sub(TD_FIELD_COUNT_ADD as u16)).to_le_bytes());
+        type_def[0x0C..0x10].copy_from_slice(&TD_METHOD_START_ADD.to_le_bytes());
+        type_def[0x38..0x3A].copy_from_slice(&(1u16 ^ TD_METHOD_COUNT_XOR).to_le_bytes());
+        data[BASE..BASE + 70].copy_from_slice(&type_def);
+
+        // type 0 -> group 0; group 0 layout start 0; entry 0 = 0x10 + static.
+        data[BASE + 104..BASE + 108].copy_from_slice(&0u32.to_le_bytes());
+        data[BASE + 120 + 8..BASE + 120 + 12].copy_from_slice(&0u32.to_le_bytes());
+        data[BASE + 108..BASE + 112].copy_from_slice(&0x0200_0010u32.to_le_bytes());
+        data
+    }
+
+    fn decode_fixture() -> &'static MhyDecoder<'static> {
+        // Leak to keep the fixture alive for the decoder's lifetime.
+        let profile: MhyProfile = serde_json::from_str(PROFILE).unwrap();
+        let data = fixture_data([0u8; 70]);
+        let meta = Box::leak(Box::new(MhyMetadata::new(data, profile).unwrap()));
+        Box::leak(Box::new(MhyDecoder::new(meta)))
+    }
+
+    #[test]
+    fn decodes_typed_lanes() {
+        let dec = decode_fixture();
+        let def = dec.type_def(0).unwrap();
+        assert_eq!(def.field_start, Some(0));
+        assert_eq!(def.field_count, 1);
+        assert_eq!(def.method_start, 0);
+        assert_eq!(def.method_count, 1);
+    }
+
+    #[test]
+    fn field_placement_reads_layout_entry() {
+        let dec = decode_fixture();
+        let placement = dec.field_placement(0, 0).unwrap();
+        assert_eq!(placement.offset, 0x10);
+        assert!(placement.is_static);
+        assert!(!placement.has_default);
+    }
+
+    #[test]
+    fn token_sentinel_is_none() {
+        let dec = decode_fixture();
+        assert_eq!(dec.string_from_token(NO_INDEX), None);
+        assert_eq!(dec.string_from_token(0), None);
+    }
+
+    #[test]
+    fn token_out_of_pool_is_none() {
+        let dec = decode_fixture();
+        // length 8, offset 0x00FF_FFFF — far past the 8-byte fixture pool.
+        assert_eq!(dec.string_from_token(0x08FF_FFFF), None);
+    }
+
+    #[test]
+    fn method_name_index_arithmetic() {
+        let dec = decode_fixture();
+        // method record is all zeros; name index = 0 ^ xor - pos
+        let pos = MD_NAME_POS_MUL.wrapping_mul(0).wrapping_add(MD_NAME_POS_ADD) ^ MD_NAME_POS_XOR;
+        let expected = (0u32 ^ MD_NAME_XOR).wrapping_sub(pos);
+        assert_eq!(dec.method_name_index(0).unwrap(), expected);
+    }
+
+    /// Real-sample checks against the documented acceptance samples.
+    #[test]
+    fn live_sample_acceptance_samples() {
+        let (Ok(metadata_path), Ok(profile_path)) =
+            (std::env::var("MHY_METADATA"), std::env::var("MHY_PROFILE"))
+        else {
+            return;
+        };
+        let data = std::fs::read(&metadata_path).expect("read MHY_METADATA");
+        let profile = MhyProfile::load(std::path::Path::new(&profile_path)).expect("profile");
+        let meta = MhyMetadata::new(data, profile).expect("parse mhy metadata");
+        let dec = MhyDecoder::new(&meta);
+
+        // §5 acceptance samples.
+        assert_eq!(dec.string_from_token(0x0800_0000).as_deref(), Some("mscorlib"));
+        assert_eq!(dec.string_from_token(0x0C00_0008).as_deref(), Some("mscorlib.dll"));
+        assert_eq!(dec.string_from_token(0x0800_0014).as_deref(), Some("<Module>"));
+
+        // §7 / §3.4 acceptance samples.
+        assert_eq!(dec.method_name(0).unwrap().as_deref(), Some(".ctor"));
+        let def = dec.type_def(0).unwrap();
+        assert_eq!(def.name.as_deref(), Some("<Module>"));
+        let runtime = dec.type_def(3).unwrap();
+        assert_eq!(runtime.name.as_deref(), Some("Runtime"));
+        assert_eq!(runtime.namespace.as_deref(), Some("Mono"));
+
+        // Vector3.x lives at +0x10 (field local index 11 of type 2323).
+        let vector3 = dec.type_def(2323).unwrap();
+        assert_eq!(vector3.display_name(), "UnityEngine.Vector3");
+        assert_eq!(vector3.field_count, 14);
+        let x = dec.field_placement(2323, 11).unwrap();
+        assert_eq!(x.offset, 0x10);
+        assert!(!x.is_static);
+    }
+}

@@ -26,6 +26,7 @@ lz4_flex = "0.11"
 rayon = "1.11.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 thiserror = "2"
 yaxpeax-arm = "0.4"
 yaxpeax-arch = "0.3"

@@ -66,6 +66,156 @@ pub const SHT_DYNSYM: u32 = 11;
 pub const SHN_UNDEF: u16 = 0;
 pub const SHT_LOUSER: u32 = 0x80000000;
 
+pub const PT_NOTE: u32 = 4;
+pub const NT_GNU_BUILD_ID: u32 = 3;
+
+/// Cheap identity probe of an ELF image: architecture and GNU build id.
+///
+/// Deliberately independent of [`Elf::new`] — a sample-fingerprint check must
+/// work even when the rest of the file would make the full parser fail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElfIdentity {
+    pub arch: String,
+    pub is_64bit: bool,
+    pub build_id: Option<String>,
+}
+
+fn arch_name(e_machine: u16) -> String {
+    match e_machine {
+        EM_386 => "x86".into(),
+        EM_ARM => "arm".into(),
+        EM_X86_64 => "x86_64".into(),
+        EM_AARCH64 => "aarch64".into(),
+        EM_RISCV => "riscv".into(),
+        other => format!("em:{other}"),
+    }
+}
+
+pub const EM_RISCV: u16 = 243;
+
+fn read_u16_le(data: &[u8], off: usize) -> Option<u16> {
+    let bytes = data.get(off..off + 2)?;
+    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn read_u32_le(data: &[u8], off: usize) -> Option<u32> {
+    let bytes = data.get(off..off + 4)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn read_u64_le(data: &[u8], off: usize) -> Option<u64> {
+    let bytes = data.get(off..off + 8)?;
+    Some(u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// Parse a GNU build-id note whose name is `GNU` and type is
+/// [`NT_GNU_BUILD_ID`]. Returns the descriptor as lower-case hex.
+fn gnu_build_id_from_note(data: &[u8]) -> Option<String> {
+    let mut pos = 0usize;
+    while pos + 12 <= data.len() {
+        let namesz = read_u32_le(data, pos)? as usize;
+        let descsz = read_u32_le(data, pos + 4)? as usize;
+        let note_type = read_u32_le(data, pos + 8)?;
+        pos += 12;
+
+        let name = data.get(pos..pos.checked_add(namesz)?)?;
+        // Notes are 4-byte aligned; trailing bytes are padding, not data.
+        let name_padded = namesz.div_ceil(4) * 4;
+        pos = pos.checked_add(name_padded)?;
+
+        let desc = data.get(pos..pos.checked_add(descsz)?)?;
+        let desc_padded = descsz.div_ceil(4) * 4;
+        pos = pos.checked_add(desc_padded)?;
+
+        // namesz includes the trailing NUL ("GNU\0").
+        let name_trimmed = name.strip_suffix(&[0]).unwrap_or(name);
+        if note_type == NT_GNU_BUILD_ID && name_trimmed == b"GNU" {
+            return Some(hex_lower(desc));
+        }
+    }
+    None
+}
+
+/// Identify an ELF image (little-endian, 32/64-bit) without a full parse.
+pub fn elf_identity(data: &[u8]) -> Option<ElfIdentity> {
+    // e_ident: magic + class + data encoding.
+    if data.len() < 64 {
+        return None;
+    }
+    if data.get(0..4) != Some(b"\x7FELF") {
+        return None;
+    }
+    let is_64bit = match data[4] {
+        1 => false,
+        2 => true,
+        _ => return None,
+    };
+    if data[5] != 1 {
+        // Big-endian ELF exists but IL2CPP targets are all little-endian.
+        return None;
+    }
+    let e_machine = read_u16_le(data, 0x12)?;
+    let arch = arch_name(e_machine);
+
+    let (phoff, phentsize, phnum) = if is_64bit {
+        (
+            read_u64_le(data, 0x20)? as usize,
+            read_u16_le(data, 0x36)? as usize,
+            read_u16_le(data, 0x38)? as usize,
+        )
+    } else {
+        (
+            read_u32_le(data, 0x1C)? as usize,
+            read_u16_le(data, 0x2A)? as usize,
+            read_u16_le(data, 0x2C)? as usize,
+        )
+    };
+
+    let mut build_id = None;
+    if phoff != 0 && phentsize >= 32 {
+        for index in 0..phnum {
+            let base = phoff.checked_add(index.checked_mul(phentsize)?)?;
+            let p_type = read_u32_le(data, base)?;
+            if p_type != PT_NOTE {
+                continue;
+            }
+            let (offset, filesz) = if is_64bit {
+                (
+                    read_u64_le(data, base + 0x08)? as usize,
+                    read_u64_le(data, base + 0x20)? as usize,
+                )
+            } else {
+                (
+                    read_u32_le(data, base + 0x04)? as usize,
+                    read_u32_le(data, base + 0x10)? as usize,
+                )
+            };
+            if let Some(note_data) = data.get(offset..offset.checked_add(filesz)?) {
+                if let Some(id) = gnu_build_id_from_note(note_data) {
+                    build_id = Some(id);
+                    break;
+                }
+            }
+        }
+    }
+
+    Some(ElfIdentity {
+        arch,
+        is_64bit,
+        build_id,
+    })
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ElfHeader {
     pub e_ident: Vec<u8>,

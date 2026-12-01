@@ -1,6 +1,8 @@
+pub mod hash;
 pub mod pattern_search;
 pub mod string_utils;
 
+pub use hash::sha256_hex;
 pub use pattern_search::find_bytes;
 pub use string_utils::{
     CPP_RESERVED_KEYWORDS, CPP_RESERVED_SPECIAL, LIBC_RESERVED_NAMES, NameSanitizerOptions,
