@@ -9,6 +9,7 @@ pub mod mhy_decode;
 pub mod mhy_profile;
 pub mod mhy_relocs;
 pub mod mhy_runtime;
+pub mod mhy_types;
 pub mod structures;
 
 pub use base::{

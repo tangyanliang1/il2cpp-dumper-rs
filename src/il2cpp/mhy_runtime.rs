@@ -147,6 +147,34 @@ impl ElfSegmentMap {
     }
 }
 
+/// Find the `.so` that belongs to `MHY_METADATA`, for the live-sample tests.
+///
+/// The profile names the build by SHA-256, not by path, so the binary is looked
+/// up next to the metadata sample (and in the usual `lib/arm64-v8a` layout).
+/// Returns `None` when nothing matches — tests then skip instead of failing.
+pub fn locate_binary_next_to(
+    metadata_path: &str,
+    profile: &crate::il2cpp::mhy_profile::MhyProfile,
+) -> Option<std::path::PathBuf> {
+    let expected = profile.fingerprint.binary_sha256.as_deref()?;
+    let mut dir = std::path::Path::new(metadata_path).parent();
+    while let Some(d) = dir {
+        for candidate in [d.join("libyuanshen.so"), d.join("lib/arm64-v8a/libyuanshen.so")] {
+            if !candidate.is_file() {
+                continue;
+            }
+            let Ok(data) = std::fs::read(&candidate) else {
+                continue;
+            };
+            if sha256_hex(&data) == expected {
+                return Some(candidate);
+            }
+        }
+        dir = d.parent();
+    }
+    None
+}
+
 /// Validation summary for a method-pointer snapshot.
 #[derive(Debug, Clone, Default)]
 pub struct MethodPointerStats {
@@ -247,11 +275,19 @@ impl MethodPointers {
     /// `expected_count` comes from the profile's `method_defs.count`; a
     /// mismatch means the snapshot belongs to another build and is rejected.
     /// `expected_sha256` (optional) pins the exact snapshot bytes.
+    ///
+    /// `bias` is the module load address for a raw `/proc/<pid>/mem` dump: every
+    /// non-zero entry is read as `module_base + link_time_va`, so it is
+    /// subtracted before validation. With a bias the SHA-256 pin is skipped
+    /// (the bytes are a memory image, not the canonical snapshot), and the
+    /// normal executable-PT_LOAD ratio check still has to pass afterwards — a
+    /// wrong bias cannot silently produce a usable table.
     pub fn load(
         path: &Path,
         expected_count: u64,
         expected_sha256: Option<&str>,
         elfs: &ElfSegmentMap,
+        bias: Option<u64>,
     ) -> Result<Self> {
         let bytes = std::fs::read(path).map_err(|e| {
             Error::Other(format!(
@@ -284,7 +320,11 @@ impl MethodPointers {
         for chunk in bytes.chunks_exact(8) {
             let mut b = [0u8; 8];
             b.copy_from_slice(chunk);
-            let va = u64::from_le_bytes(b);
+            let raw = u64::from_le_bytes(b);
+            let va = match bias {
+                Some(b) if raw != 0 => raw.wrapping_sub(b),
+                _ => raw,
+            };
             if va != 0 {
                 stats.nonzero += 1;
                 if va % 4 == 0 {
@@ -308,7 +348,10 @@ impl MethodPointers {
         finish_stats(&mut stats, &entries, unaligned_samples)?;
 
         let sha = Some(sha256_hex(&bytes));
-        if let Some(expected) = expected_sha256 {
+        if bias.is_some() {
+            stats.source = Some("snapshot-bias-subtracted");
+        }
+        if let (Some(expected), None) = (expected_sha256, bias) {
             let got = sha.as_deref().unwrap_or("");
             if got != expected {
                 return Err(Error::InvalidFormat(format!(
@@ -459,7 +502,7 @@ mod tests {
         let elf = fake_elf(&[(0, 0, 0x1000, PF_X), (0x2000, 0x1800, 0x800, 6)]);
         let map = ElfSegmentMap::from_elf64(&elf).unwrap();
         let path = write_snapshot("ok", &[0x100, 0x204, 0, 0x800]);
-        let mp = MethodPointers::load(&path, 4, None, &map).unwrap();
+        let mp = MethodPointers::load(&path, 4, None, &map, None).unwrap();
         assert_eq!(mp.stats.nonzero, 3);
         assert_eq!(mp.stats.executable, 3);
         assert_eq!(mp.stats.unique, 3);
@@ -473,7 +516,36 @@ mod tests {
         let elf = fake_elf(&[(0, 0, 0x1000, PF_X), (0x2000, 0x1800, 0x800, 6)]);
         let map = ElfSegmentMap::from_elf64(&elf).unwrap();
         let path = write_snapshot("biased", &[0x7f00_0000_0100, 0x7f00_0000_0200]);
-        let err = MethodPointers::load(&path, 2, None, &map).unwrap_err();
+        let err = MethodPointers::load(&path, 2, None, &map, None).unwrap_err();
+        assert!(format!("{err}").contains("executable PT_LOAD"));
+        std::fs::remove_file(path).ok();
+    }
+
+    /// A `/proc/<pid>/mem` dump of the same table carries `module_base + va`;
+    /// subtracting the base has to reproduce the canonical link-time table.
+    #[test]
+    fn accepts_module_biased_memory_dump() {
+        let elf = fake_elf(&[(0, 0, 0x1000, PF_X), (0x2000, 0x1800, 0x800, 6)]);
+        let map = ElfSegmentMap::from_elf64(&elf).unwrap();
+        let base: u64 = 0x7f00_0000_0000;
+        let path = write_snapshot("mem", &[base + 0x100, 0, base + 0x204]);
+        let mp = MethodPointers::load(&path, 3, None, &map, Some(base)).unwrap();
+        assert_eq!(mp.entries, vec![0x100, 0, 0x204]);
+        assert_eq!(mp.stats.nonzero, 2);
+        assert_eq!(mp.stats.executable, 2);
+        assert_eq!(mp.stats.source.as_deref(), Some("snapshot-bias-subtracted"));
+        std::fs::remove_file(path).ok();
+    }
+
+    /// A bias that is not the real base leaves the entries outside every
+    /// executable PT_LOAD, and the existing check must still reject them.
+    #[test]
+    fn rejects_wrong_module_bias() {
+        let elf = fake_elf(&[(0, 0, 0x1000, PF_X), (0x2000, 0x1800, 0x800, 6)]);
+        let map = ElfSegmentMap::from_elf64(&elf).unwrap();
+        let base: u64 = 0x7f00_0000_0000;
+        let path = write_snapshot("mem-bad", &[base + 0x100, base + 0x204]);
+        let err = MethodPointers::load(&path, 2, None, &map, Some(0x4000_0000)).unwrap_err();
         assert!(format!("{err}").contains("executable PT_LOAD"));
         std::fs::remove_file(path).ok();
     }
@@ -553,31 +625,10 @@ mod tests {
         };
         let profile = crate::il2cpp::mhy_profile::MhyProfile::load(Path::new(&profile_path))
             .expect("load MHY_PROFILE");
-        let binary = profile.fingerprint.binary_sha256.clone().expect("binary sha256");
-        // The profile names the build, not a path: take the `.so` from the same
-        // directory tree as the metadata sample.
-        let meta_path = std::path::Path::new(&metadata_path);
-        let mut so = None;
-        let mut dir = meta_path.parent();
-        while let Some(d) = dir {
-            for candidate in [d.join("libyuanshen.so"), d.join("lib/arm64-v8a/libyuanshen.so")] {
-                if candidate.is_file() {
-                    so = Some(candidate);
-                    break;
-                }
-            }
-            if so.is_some() {
-                break;
-            }
-            dir = d.parent();
-        }
-        let Some(so) = so else { return };
-        let data = std::fs::read(&so).expect("read libyuanshen.so");
-        assert_eq!(
-            crate::utils::sha256_hex(&data),
-            binary,
-            "the .so next to the metadata is not the build the profile was derived from"
-        );
+        let Some(so) = locate_binary_next_to(&metadata_path, &profile) else {
+            return;
+        };
+        let data = std::fs::read(&so).expect("read .so");
 
         let map = ElfSegmentMap::from_elf64(&data).expect("PT_LOAD map");
         let Some(relocs) = crate::il2cpp::mhy_relocs::RelocationMap::from_elf64(&data, &map)
@@ -608,7 +659,7 @@ mod tests {
         let elf = fake_elf(&[(0, 0, 0x1000, PF_X)]);
         let map = ElfSegmentMap::from_elf64(&elf).unwrap();
         let path = write_snapshot("count", &[0x100]);
-        let err = MethodPointers::load(&path, 2, None, &map).unwrap_err();
+        let err = MethodPointers::load(&path, 2, None, &map, None).unwrap_err();
         assert!(format!("{err}").contains("declares 2 method definitions"));
         std::fs::remove_file(path).ok();
     }

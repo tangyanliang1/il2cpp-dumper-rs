@@ -82,6 +82,10 @@ pub struct MhyRuntime {
     /// Link-time VA of `Il2CppCodeRegistration`. Used as a structural anchor:
     /// `+0x18` must point at the table and `+0x60` at its end.
     pub code_registration_va: Option<u64>,
+    /// Link-time VA of the flat `Il2CppType[]` array (16 B per record).
+    pub type_table_va: Option<u64>,
+    /// Number of `Il2CppType` records at `type_table_va`.
+    pub type_table_count: Option<u64>,
     /// SHA-256 of the `u64` snapshot file (715,976 × 8 bytes), if one is used.
     pub method_pointers_snapshot_sha256: Option<String>,
     /// How the snapshot values are to be read: `link_time_va` (this build) or

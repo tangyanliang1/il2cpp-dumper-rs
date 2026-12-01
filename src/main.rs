@@ -23,6 +23,7 @@ use il2cpp_dumper::il2cpp::mhy_decode::MhyDecoder;
 use il2cpp_dumper::il2cpp::mhy_profile::MhyProfile;
 use il2cpp_dumper::il2cpp::mhy_relocs;
 use il2cpp_dumper::il2cpp::mhy_runtime;
+use il2cpp_dumper::il2cpp::mhy_types;
 use il2cpp_dumper::utils::sha256_hex;
 use std::io::{BufWriter, Write};
 use il2cpp_dumper::output::decompiler::Il2CppDecompiler;
@@ -154,6 +155,16 @@ struct Cli {
         help_heading = "Container"
     )]
     mhy_method_pointers: Option<String>,
+    /// Module load bias (hex) for raw `/proc/<pid>/mem` dumps of the table:
+    /// non-zero entries are read as `module_base + link_time_va`, so the bias
+    /// is subtracted before validation. Do not use it with a snapshot file.
+    #[arg(
+        long = "mhy-method-pointers-bias",
+        value_name = "HEX",
+        value_parser = parse_hex_u64,
+        help_heading = "Container"
+    )]
+    mhy_method_pointers_bias: Option<u64>,
     /// Print the metadata/binary sample fingerprint (SHA-256, sizes, ELF build
     /// id, arch) and exit. Use it to bootstrap a new MHY profile.
     #[arg(long = "mhy-print-fingerprint", help_heading = "Container")]
@@ -390,6 +401,7 @@ fn run_mhy_stage(
     profile_path: &std::path::Path,
     level: &str,
     method_pointers_path: Option<&std::path::Path>,
+    method_pointers_bias: Option<u64>,
 ) -> Result<()> {
     println!();
     println!(
@@ -453,6 +465,7 @@ fn run_mhy_stage(
     // P2: load and validate the method-pointer snapshot before writing the
     // report, so the report can carry its stats instead of `null`.
     let mut method_pointers: Option<mhy_runtime::MethodPointers> = None;
+    let mut type_table: Option<mhy_types::TypeTable> = None;
     let mut elfs: Option<mhy_runtime::ElfSegmentMap> = None;
     if level == "full" {
         let map = mhy_runtime::ElfSegmentMap::from_elf64(binary_bytes)?;
@@ -530,6 +543,7 @@ fn run_mhy_stage(
                     expected_count,
                     expected_sha.as_deref(),
                     &map,
+                    method_pointers_bias,
                 )?;
                 sp.finish_and_clear();
                 Some(mp)
@@ -574,6 +588,37 @@ fn run_mhy_stage(
             (None, None) => None,
         };
         method_pointers = mp;
+
+        // Static Il2CppType[]: without it a field type stays a bare index.
+        let rt = meta.profile.runtime.as_ref();
+        if let (Some(va), Some(count)) = (
+            rt.and_then(|r| r.type_table_va),
+            rt.and_then(|r| r.type_table_count),
+        ) {
+            let type_defs = meta.count("type_defs").ok_or_else(|| {
+                il2cpp_dumper::error::Error::InvalidMetadata(
+                    "MHY profile declares no type_defs count; cannot validate Il2CppType[]".into(),
+                )
+            })?;
+            let sp = spinner("Reading Il2CppType[] from the binary...");
+            let table = mhy_types::TypeTable::load(binary_bytes, &map, va, count, type_defs)?;
+            sp.finish_and_clear();
+            let mut class = 0u64;
+            let mut value = 0u64;
+            for (_, rec) in table.iter() {
+                match rec.kind {
+                    0x12 => class += 1,
+                    0x11 => value += 1,
+                    _ => {}
+                }
+            }
+            print_success(&format!(
+                "Type table (static): {count} records at {va:#X}, {class} class / {value} valuetype \
+                 (only kinds with a typeDef index are resolvable)"
+            ));
+            type_table = Some(table);
+        }
+
         elfs = Some(map);
     }
 
@@ -590,7 +635,7 @@ fn run_mhy_stage(
 
     match level {
         "methods" => {
-            run_mhy_methods(&meta, std::path::Path::new(output_dir), None, None)?;
+            run_mhy_methods(&meta, std::path::Path::new(output_dir), None, None, None)?;
         }
         "full" => {
             run_mhy_methods(
@@ -598,6 +643,7 @@ fn run_mhy_stage(
                 std::path::Path::new(output_dir),
                 method_pointers.as_ref(),
                 elfs.as_ref(),
+                type_table.as_ref(),
             )?;
         }
         _ => {
@@ -613,11 +659,35 @@ fn run_mhy_stage(
 
 /// P1 outputs: type-index.tsv, method-index.tsv, field-index.tsv.
 /// With a P2 snapshot it also writes method-map.csv.
+/// Resolve a field's `type_index` into `(kind, display type)`.
+///
+/// Only CLASS/VALUETYPE records carry a typeDef index on this build; everything
+/// else reports its kind and no name, instead of inventing a pointer chain.
+fn resolve_field_type(
+    table: &mhy_types::TypeTable,
+    types: &[il2cpp_dumper::il2cpp::mhy_decode::MhyTypeDef],
+    type_index: u32,
+) -> (String, String) {
+    let Some(rec) = table.get(u64::from(type_index)) else {
+        return ("out_of_range".to_string(), String::new());
+    };
+    let kind = mhy_types::kind_name(rec.kind).to_string();
+    let Some(td) = rec.type_def_index() else {
+        return (kind, String::new());
+    };
+    let name = types
+        .get(td as usize)
+        .map(|def| def.display_name())
+        .unwrap_or_default();
+    (kind, name)
+}
+
 fn run_mhy_methods(
     meta: &MhyMetadata,
     dir: &std::path::Path,
     method_pointers: Option<&mhy_runtime::MethodPointers>,
     elfs: Option<&mhy_runtime::ElfSegmentMap>,
+    type_table: Option<&mhy_types::TypeTable>,
 ) -> Result<()> {
     let decoder = MhyDecoder::new(meta);
 
@@ -728,10 +798,17 @@ fn run_mhy_methods(
     let mut field_name_failures = 0u64;
     {
         let mut out = BufWriter::new(fs::File::create(&field_path)?);
-        writeln!(
-            out,
-            "type_def\ttype_name\tglobal_field_id\tlocal\tfield_name\ttype_index\toffset\toffset_kind\tstatic\tdefault_flag\tconfidence"
-        )?;
+        if type_table.is_some() {
+            writeln!(
+                out,
+                "type_def\ttype_name\tglobal_field_id\tlocal\tfield_name\ttype_index\ttype_kind\tfield_type\toffset\toffset_kind\tstatic\tdefault_flag\tconfidence"
+            )?;
+        } else {
+            writeln!(
+                out,
+                "type_def\ttype_name\tglobal_field_id\tlocal\tfield_name\ttype_index\toffset\toffset_kind\tstatic\tdefault_flag\tconfidence"
+            )?;
+        }
         for def in &types {
             let Some(start) = def.field_start else {
                 continue;
@@ -744,20 +821,43 @@ fn run_mhy_methods(
                 if name.is_none() {
                     field_name_failures += 1;
                 }
-                writeln!(
-                    out,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t0x{:X}\tmhy_type_local\t{}\t{}\t{}",
-                    def.index,
-                    tsv_field(&def.display_name()),
-                    g,
-                    local,
-                    tsv_field(name.as_deref().unwrap_or("")),
-                    field.type_index,
-                    placement.offset,
-                    placement.is_static,
-                    placement.has_default,
-                    if name.is_some() { "0.99" } else { "0.0" },
-                )?;
+                let (kind_label, type_label) = match type_table {
+                    Some(table) => resolve_field_type(table, &types, field.type_index),
+                    None => (String::new(), String::new()),
+                };
+                if type_table.is_some() {
+                    writeln!(
+                        out,
+                        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t0x{:X}\tmhy_type_local\t{}\t{}\t{}",
+                        def.index,
+                        tsv_field(&def.display_name()),
+                        g,
+                        local,
+                        tsv_field(name.as_deref().unwrap_or("")),
+                        field.type_index,
+                        kind_label,
+                        tsv_field(&type_label),
+                        placement.offset,
+                        placement.is_static,
+                        placement.has_default,
+                        if name.is_some() { "0.99" } else { "0.0" },
+                    )?;
+                } else {
+                    writeln!(
+                        out,
+                        "{}\t{}\t{}\t{}\t{}\t{}\t0x{:X}\tmhy_type_local\t{}\t{}\t{}",
+                        def.index,
+                        tsv_field(&def.display_name()),
+                        g,
+                        local,
+                        tsv_field(name.as_deref().unwrap_or("")),
+                        field.type_index,
+                        placement.offset,
+                        placement.is_static,
+                        placement.has_default,
+                        if name.is_some() { "0.99" } else { "0.0" },
+                    )?;
+                }
                 field_rows += 1;
             }
         }
@@ -770,8 +870,9 @@ fn run_mhy_methods(
     ));
     print_warn(
         "Field offsets are per-type metadata layout (offset_kind=mhy_type_local): they are not \
-         live-object offsets after inheritance expansion, and type_index needs the runtime \
-         Il2CppType table (P2) to become a type name.",
+         live-object offsets after inheritance expansion. field_type resolves only CLASS and \
+         VALUETYPE records (plus the primitive kinds); genericinst / ptr / szarray / var keep \
+         their kind but no name, because those records store no usable link in the image.",
     );
 
     // ---- property-index.tsv -------------------------------------------------
@@ -838,21 +939,45 @@ fn run_mhy_methods(
     // ---- interface-slot-index.tsv -------------------------------------------
     // The 6-byte slot table is internally consistent (type index < 751,345 for
     // every record, vtable slot <= 249), but the typeDef start/count lane does
-    // not partition it, so rows are not attributed to a declaring type.
+    // not partition it, so rows are not attributed to a declaring type. With
+    // the static Il2CppType[] the interface itself can still be named, which
+    // is a different question from who declared it.
     let slot_count = decoder.interface_slot_count();
     let slot_path = dir.join("interface-slot-index.tsv");
+    let mut slot_names = 0u32;
+    let mut slot_unnamed = 0u32;
     {
         let mut out = BufWriter::new(fs::File::create(&slot_path)?);
-        writeln!(out, "slot_id\tinterface_type_index\tvtable_slot")?;
+        writeln!(
+            out,
+            "slot_id\tinterface_type_index\tinterface_type_kind\tinterface_type_name\tvtable_slot"
+        )?;
         for slot in 0..slot_count as u32 {
             let (type_index, vtable_slot) = decoder.interface_slot(slot)?;
-            writeln!(out, "{slot}\t{type_index}\t{vtable_slot}")?;
+            let (kind, name) = match type_table {
+                // An interface is normally a CLASS record naming a typeDef.
+                Some(table) => resolve_field_type(table, &types, type_index),
+                None => ("unresolved".to_string(), String::new()),
+            };
+            if name.is_empty() {
+                slot_unnamed += 1;
+            } else {
+                slot_names += 1;
+            }
+            writeln!(
+                out,
+                "{slot}\t{type_index}\t{kind}\t{}\t{vtable_slot}",
+                tsv_field(&name)
+            )?;
         }
     }
     print_success(&format!(
-        "Interface slots: {} ({} rows, owner attribution withheld)",
+        "Interface slots: {} ({} rows, {} named via Il2CppType, {} unnamed, owner \
+         attribution withheld)",
         style(slot_path.display().to_string()).white().bold(),
-        slot_count
+        slot_count,
+        slot_names,
+        slot_unnamed
     ));
 
     if let (Some(mp), Some(elf_map)) = (method_pointers, elfs) {
@@ -1172,6 +1297,19 @@ fn parse_hex_input(input: &str) -> u64 {
         .trim_start_matches("0x")
         .trim_start_matches("0X");
     u64::from_str_radix(trimmed, 16).unwrap_or(0)
+}
+
+/// `clap` value parser for optional hex arguments. Rejects empty / garbage
+/// input instead of silently becoming `0`, so a typo cannot disable the bias.
+fn parse_hex_u64(input: &str) -> std::result::Result<u64, String> {
+    let trimmed = input
+        .trim()
+        .trim_start_matches("0x")
+        .trim_start_matches("0X");
+    if trimmed.is_empty() {
+        return Err("Hex value cannot be empty".into());
+    }
+    u64::from_str_radix(trimmed, 16).map_err(|_| format!("'{input}' is not a valid hex value"))
 }
 
 /// The runtime base requested for a memory dump, whichever channel supplied it:
@@ -2537,6 +2675,7 @@ fn run() -> Result<()> {
             std::path::Path::new(profile_path),
             level,
             cli.mhy_method_pointers.as_deref().map(std::path::Path::new),
+            cli.mhy_method_pointers_bias,
         )?;
         return Ok(());
     }
