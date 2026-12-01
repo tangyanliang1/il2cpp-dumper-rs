@@ -670,6 +670,7 @@ fn run_mhy_stage(
 /// else reports its kind and no name, instead of inventing a pointer chain.
 fn resolve_field_type(
     table: &mhy_types::TypeTable,
+    decoder: &MhyDecoder,
     types: &[il2cpp_dumper::il2cpp::mhy_decode::MhyTypeDef],
     type_index: u32,
 ) -> (String, String) {
@@ -677,6 +678,17 @@ fn resolve_field_type(
         return ("out_of_range".to_string(), String::new());
     };
     let kind = mhy_types::kind_name(rec.kind).to_string();
+    // A generic parameter carries its own name (`VAR` / `MVAR`).
+    if matches!(rec.kind, 0x13 | 0x1e) {
+        if let Some(name) = mhy_types::generic_parameter_name(decoder, rec.data as u32) {
+            return (kind, name);
+        }
+        return (kind, String::new());
+    }
+    // Only CLASS / VALUETYPE keep a typeDef index in `data`. A GENERICINST record
+    // does NOT index the 12-byte generic-instance section (verified: `List`1`,
+    // `Func`1` and `Lazy`1` never appear in the records its `data` points at), so
+    // it reports the kind only rather than guessing a definition name.
     let Some(td) = rec.type_def_index() else {
         return (kind, String::new());
     };
@@ -827,7 +839,7 @@ fn run_mhy_methods(
                     field_name_failures += 1;
                 }
                 let (kind_label, type_label) = match type_table {
-                    Some(table) => resolve_field_type(table, &types, field.type_index),
+                    Some(table) => resolve_field_type(table, &decoder, &types, field.type_index),
                     None => (String::new(), String::new()),
                 };
                 if type_table.is_some() {
@@ -961,7 +973,7 @@ fn run_mhy_methods(
             let (type_index, vtable_slot) = decoder.interface_slot(slot)?;
             let (kind, name) = match type_table {
                 // An interface is normally a CLASS record naming a typeDef.
-                Some(table) => resolve_field_type(table, &types, type_index),
+                Some(table) => resolve_field_type(table, &decoder, &types, type_index),
                 None => ("unresolved".to_string(), String::new()),
             };
             if name.is_empty() {

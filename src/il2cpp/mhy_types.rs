@@ -107,6 +107,26 @@ impl Il2CppTypeRecord {
     }
 }
 
+/// Read `u32` field `add` of record `index` in a strided metadata section.
+fn section_u32(meta: &crate::il2cpp::mhy::MhyMetadata, name: &str, index: u64, add: u64) -> Option<u32> {
+    let section = meta.section(name)?;
+    if index >= section.count {
+        return None;
+    }
+    let rel = section.offset + section.stride * index + add;
+    let bytes = meta.payload_slice(rel, 4)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// Name of a generic parameter (`VAR` / `MVAR` records carry its index in `data`).
+pub fn generic_parameter_name(
+    decoder: &crate::il2cpp::mhy_decode::MhyDecoder<'_>,
+    param_index: u32,
+) -> Option<String> {
+    let token = section_u32(decoder.metadata(), "generic_parameters", u64::from(param_index), 0)?;
+    decoder.string_from_token(token)
+}
+
 /// The flat `Il2CppType[]` array of one image.
 pub struct TypeTable {
     records: Vec<Il2CppTypeRecord>,
@@ -310,6 +330,35 @@ mod tests {
         let left = table.get(442_462).expect("record");
         assert_eq!(kind_name(left.kind), "valuetype");
         assert_eq!(left.type_def_index(), Some(2323));
+    }
+
+    /// Real-sample test: generic parameter names resolve through the
+    /// `generic_parameters` section (plain u32 name token, no position mask).
+    #[test]
+    fn live_generic_parameter_names() {
+        let (Ok(metadata_path), Ok(profile_path)) =
+            (std::env::var("MHY_METADATA"), std::env::var("MHY_PROFILE"))
+        else {
+            return;
+        };
+        let profile = crate::il2cpp::mhy_profile::MhyProfile::load(std::path::Path::new(
+            &profile_path,
+        ))
+        .expect("load profile");
+        let data = std::fs::read(&metadata_path).expect("read metadata");
+        let meta = crate::il2cpp::mhy::MhyMetadata::new(data, profile).expect("parse metadata");
+        let decoder = crate::il2cpp::mhy_decode::MhyDecoder::new(&meta);
+
+        // ValueTuple`1's T1 and Dictionary`2's TValue/TKey.
+        assert_eq!(generic_parameter_name(&decoder, 29).as_deref(), Some("T1"));
+        assert_eq!(
+            generic_parameter_name(&decoder, 419).as_deref(),
+            Some("TValue")
+        );
+        assert_eq!(
+            generic_parameter_name(&decoder, 420).as_deref(),
+            Some("TKey")
+        );
     }
 
     #[test]
