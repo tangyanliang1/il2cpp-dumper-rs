@@ -681,6 +681,67 @@ fn run_mhy_methods(
          Il2CppType table (P2) to become a type name.",
     );
 
+    // ---- property-index.tsv -------------------------------------------------
+    // Only the property *name* is claimed: the attribute lane decodes to one
+    // constant value across all 113,585 records and the getter/setter lanes do
+    // not produce sane indexes, so they are not reported as facts.
+    let sp = spinner("Building property ownership...");
+    let prop_owners = decoder.property_owner_map()?;
+    sp.finish_and_clear();
+    let prop_count = decoder.property_count();
+    let prop_path = dir.join("property-index.tsv");
+    let mut prop_name_failures = 0u64;
+    {
+        let mut out = BufWriter::new(fs::File::create(&prop_path)?);
+        writeln!(out, "property_id\ttype_def\ttype_name\tlocal\tproperty_name\tconfidence")?;
+        for g in 0..prop_count as u32 {
+            let owner = prop_owners[g as usize];
+            let type_name = if owner == u32::MAX {
+                String::new()
+            } else {
+                types
+                    .get(owner as usize)
+                    .map(|def| def.display_name())
+                    .unwrap_or_default()
+            };
+            let name = decoder.property_name(g)?;
+            if name.is_none() {
+                prop_name_failures += 1;
+            }
+            let local = match owner {
+                u32::MAX => "-".to_string(),
+                _ => {
+                    let start = types[owner as usize].property_start.unwrap_or(g) as u64;
+                    (g as u64).saturating_sub(start).to_string()
+                }
+            };
+            writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{}\t{}",
+                g,
+                if owner == u32::MAX {
+                    "-".to_string()
+                } else {
+                    owner.to_string()
+                },
+                tsv_field(&type_name),
+                local,
+                tsv_field(name.as_deref().unwrap_or("")),
+                if name.is_some() { "0.9" } else { "0.0" }
+            )?;
+        }
+    }
+    print_success(&format!(
+        "Property index: {} ({} properties, {} name failures)",
+        style(prop_path.display().to_string()).white().bold(),
+        prop_count,
+        prop_name_failures
+    ));
+    print_warn(
+        "property-index.tsv carries names only: attrs decodes to a single constant across all \
+         records and getter/setter lanes have no verified formula, so they stay unreported.",
+    );
+
     if let (Some(mp), Some(elf_map)) = (method_pointers, elfs) {
         let sp = spinner("Writing method map...");
         let map_path = dir.join("method-map.csv");

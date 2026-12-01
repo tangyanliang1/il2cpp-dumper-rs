@@ -382,6 +382,55 @@ impl<'a> MhyDecoder<'a> {
         Ok(owners)
     }
 
+    /// Owner type of every propertyDef, from the typeDef property ranges.
+    ///
+    /// Same contract as [`Self::method_owner_map`]: overlapping ranges are an
+    /// inconsistency, not something to paper over with a guessed owner.
+    pub fn property_owner_map(&self) -> Result<Vec<u32>> {
+        let total = self.property_count();
+        let mut owners = vec![u32::MAX; total as usize];
+        let mut gaps = 0usize;
+        for t in 0..self.type_count() as u32 {
+            let def = self.type_def(t)?;
+            if def.property_count == 0 {
+                continue;
+            }
+            let Some(start) = def.property_start else {
+                return Err(Error::InvalidMetadata(format!(
+                    "typeDef {t} declares {} properties but no property_start",
+                    def.property_count
+                )));
+            };
+            let end = start as u64 + def.property_count as u64;
+            if end > total {
+                return Err(Error::InvalidMetadata(format!(
+                    "typeDef {t} declares properties {start}..{end} but the property table has                      {total} records; profile and metadata disagree"
+                )));
+            }
+            for slot in &mut owners[start as usize..end as usize] {
+                if *slot == u32::MAX {
+                    *slot = t;
+                } else {
+                    gaps += 1;
+                }
+            }
+        }
+        if gaps > 0 {
+            return Err(Error::InvalidMetadata(format!(
+                "property ranges overlap at {gaps} slot(s); refusing to guess owners"
+            )));
+        }
+        Ok(owners)
+    }
+
+    pub fn property_count(&self) -> u64 {
+        self.meta.count("property_defs").unwrap_or(0)
+    }
+
+    pub fn property_name(&self, g: u32) -> Result<Option<String>> {
+        Ok(self.string_from_token(self.property_def(g)?.name_index))
+    }
+
     // -------------------------------------------------------------- fieldDef
     pub fn field_def(&self, g: u32) -> Result<MhyFieldDef> {
         let pos = FD_POS_MUL.wrapping_mul(g) ^ FD_POS_XOR;
@@ -608,5 +657,29 @@ mod tests {
         let x = dec.field_placement(2323, 11).unwrap();
         assert_eq!(x.offset, 0x10);
         assert!(!x.is_static);
+
+        // Property names decode through the same token lane; the first ten are
+        // the readback-verified head of the property table.
+        let expected = [
+            "Constraints",
+            "Attributes",
+            "Length",
+            "Item",
+            "Length",
+            "Item",
+            "Value",
+            "Length",
+            "Names",
+            "Values",
+        ];
+        for (g, want) in expected.iter().enumerate() {
+            assert_eq!(dec.property_name(g as u32).unwrap().as_deref(), Some(*want));
+        }
+        let owners = dec.property_owner_map().expect("property owners");
+        assert_eq!(owners.len() as u64, dec.property_count());
+        // The first owner is whatever typeDef owns property slot 0, so assert
+        // the range agreement rather than a type index.
+        assert_eq!(dec.type_def(owners[0]).unwrap().property_start, Some(0));
+        assert!(owners.iter().all(|owner| *owner != u32::MAX));
     }
 }
