@@ -193,6 +193,18 @@ fn write_header<W: Write>(
         "//           sum==parameter_defs:{} sentinel_mismatch:{} out_of_range:{}",
         check.parameters == check.parameter_defs, check.sentinel_mismatches, check.out_of_range
     )?;
+    let gcheck = input.decoder.generic_container_check()?;
+    writeln!(
+        out,
+        "// gmethods: {} generic methods over {} containers / {} parameters, sum==generic_parameters:{}",
+        gcheck.methods_with_container, gcheck.containers, gcheck.arguments,
+        gcheck.arguments == gcheck.generic_parameters
+    )?;
+    writeln!(
+        out,
+        "//           name_unresolved:{} index_out_of_range:{} range_out_of_range:{}",
+        gcheck.unresolved_names, gcheck.index_out_of_range, gcheck.range_out_of_range
+    )?;
     let spans = input.decoder.interface_span_check()?;
     writeln!(
         out,
@@ -293,7 +305,15 @@ fn write_header<W: Write>(
     )?;
     writeln!(
         out,
-        "//             MethodAttributes), impl attributes (+0x10) and the vtable slot (+0x16)."
+        "//             MethodAttributes), impl attributes (+0x10) and the vtable slot (+0x16);"
+    )?;
+    writeln!(
+        out,
+        "//             generic parameter names (methodDef +0x14 -> generic_containers ->"
+    )?;
+    writeln!(
+        out,
+        "//             generic_parameters); generic arguments of genericinst types."
     )?;
     if images.images != 0 {
         writeln!(out, "//             image/assembly names and their contiguous typeDef ranges.")?;
@@ -303,7 +323,12 @@ fn write_header<W: Write>(
     }
     writeln!(
         out,
-        "// UNKNOWN   : custom attributes; method generic-container slot semantics beyond its index."
+        "// UNKNOWN   : custom attributes (no attribute table decoded); generic_containers'"
+    )?;
+    writeln!(
+        out,
+        "//             `kind`/`owner` words are not interpreted{}.",
+        if images.images == 0 { "; image/assembly (startup file absent)" } else { "" }
     )?;
     if input.generics.is_none() {
         writeln!(out, "//             generic arguments (generic tables absent).")?;
@@ -442,6 +467,15 @@ fn write_type<W: Write>(
         };
         let flags = input.decoder.method_flags(g)?;
         let decl = method_declaration(&flags);
+        // Generic parameters come from methodDef+0x14 → generic_containers →
+        // generic_parameters, all static. Never inline `<...>` without a
+        // resolved name.
+        let generic = input.decoder.method_generic_parameters(g)?;
+        let method_name = if generic.is_empty() {
+            method_name
+        } else {
+            format!("{method_name}<{}>", generic.join(", "))
+        };
         writeln!(
             out,
             "    {decl} {} {method_name}({}); // g={g}, {}, flags=0x{:04X}, {entry_note}",
@@ -995,6 +1029,19 @@ mod tests {
             "signature header"
         );
         assert!(text.contains("sum==parameter_defs:true sentinel_mismatch:0 out_of_range:0"));
+        // Generic methods: methodDef+0x14 -> generic_containers -> generic_parameters.
+        // Tuple.Create<T1..T7> is the anchor; the header closes the full table.
+        assert!(
+            text.contains(
+                "// gmethods: 2573 generic methods over 4339 containers / 5703 parameters, sum==generic_parameters:true"
+            ),
+            "generic method header"
+        );
+        assert!(text.contains("name_unresolved:0 index_out_of_range:0 range_out_of_range:0"));
+        assert!(text.contains("Create<T1>(T1 item1); // g=750"));
+        assert!(text.contains("Create<T1, T2, T3, T4, T5, T6, T7>("));
+        assert!(text.contains("IfNullAndNullsAreIllegalThenThrow<T>(",
+            ), "first generic method keeps its T");
         // Interfaces: the runtime slices the table with the typeDef span, so the
         // Unity UI contract is the anchor (`Text` vs `Image` differ by exactly
         // the two Image-only interfaces).
@@ -1044,7 +1091,7 @@ mod tests {
             "every property must emit exactly one line"
         );
         assert!(
-            text.contains("// UNKNOWN   : custom attributes; method generic-container"),
+            text.contains("// UNKNOWN   : custom attributes (no attribute table decoded); generic_containers'"),
             "unknown header"
         );
         // Method attributes are real metadata: the header histogram and the

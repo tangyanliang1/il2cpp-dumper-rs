@@ -322,6 +322,9 @@ impl MhyMetadata {
                 "method_visibility": true,
                 "method_flags": true,
                 "method_vtable_slots": true,
+                // methodDef+0x14 -> generic_containers -> generic_parameters is
+                // pure metadata arithmetic (design §0.2).
+                "method_generic_parameters": true,
                 "image_assembly_names": self.startup.is_some(),
                 "image_typedef_ranges": self.startup.is_some(),
                 "generic_arguments": type_table.is_some() && self.startup.is_some()
@@ -331,7 +334,9 @@ impl MhyMetadata {
                         && r.generic_inst_count.is_some()),
                 "parent_chain": typed,
                 "events": false,
-                "generic_arguments": false,
+                // Resolved from startup generic-class records + the
+                // relocation-backed generic-inst table; needs both tables.
+                "generic_arguments": typed && self.startup.is_some(),
                 "safe_invocation": false,
             },
             "provenance": self.profile.provenance,

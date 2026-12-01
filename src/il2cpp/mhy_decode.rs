@@ -210,6 +210,42 @@ pub struct MhyMethodSignature {
 /// 459,181 public / 159,322 private / 63,704 family / 33,712 assembly /
 /// 57 famorassem, `0x1000` (RTSpecialName) lands on `.ctor`/`.cctor`, and the
 /// virtual bit is set on exactly the 239,920 methods whose `+0x16` lane is not
+/// Generic container (`generic_containers`, 16 B). `argc` parameters start at
+/// `parameter_start` in `generic_parameters`; `kind` is 1 for method containers
+/// and 0 for type containers in this sample (both are used by methods, so the
+/// decoder does not rely on it). `owner` is **not** the owning methodDef index
+/// for this build — it stays uninterpreted rather than being guessed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MhyGenericContainer {
+    pub argc: u32,
+    pub parameter_start: u32,
+    pub kind: u32,
+    pub owner: u32,
+}
+
+/// Whole-table check of the generic-container lane.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GenericContainerCheck {
+    pub containers: u64,
+    pub arguments: u64,
+    pub generic_parameters: u64,
+    pub methods: u64,
+    pub methods_with_container: u64,
+    pub parameter_names: u64,
+    pub unresolved_names: u64,
+    pub index_out_of_range: u64,
+    pub range_out_of_range: u64,
+}
+
+impl GenericContainerCheck {
+    /// `Σ argc` must cover `generic_parameters` exactly.
+    pub fn consistent(&self) -> bool {
+        self.arguments == self.generic_parameters
+            && self.index_out_of_range == 0
+            && self.range_out_of_range == 0
+    }
+}
+
 /// the sentinel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MhyMethodFlags {
@@ -720,6 +756,116 @@ impl<'a> MhyDecoder<'a> {
             generic_container: (generic != MD_LANE_NONE).then_some(generic),
             vtable_slot: (slot != MD_LANE_NONE).then_some(slot),
         })
+    }
+
+    /// One 16-byte generic-container record, or `None` when `index` is outside
+    /// the section (the caller decides whether that is a decode failure).
+    ///
+    /// Layout verified against the file plus `generic_parameters` closure:
+    /// `Σ argc` over all 4,339 containers equals **5,703**, exactly the number
+    /// of `generic_parameters` records, and every sampled container resolves to
+    /// sane names (`T`, `T1…T7`, `TInput`, `TOutput`).
+    pub fn generic_container(&self, index: u32) -> Result<Option<MhyGenericContainer>> {
+        let Some(section) = self.meta.section("generic_containers") else {
+            return Ok(None);
+        };
+        if u64::from(index) >= section.count {
+            return Ok(None);
+        }
+        Ok(Some(MhyGenericContainer {
+            argc: self.rec_u32("generic_containers", index as u64, 0)?,
+            parameter_start: self.rec_u32("generic_containers", index as u64, 4)?,
+            kind: self.rec_u32("generic_containers", index as u64, 8)?,
+            owner: self.rec_u32("generic_containers", index as u64, 12)?,
+        }))
+    }
+
+    pub fn generic_container_count(&self) -> u64 {
+        self.meta.count("generic_containers").unwrap_or(0)
+    }
+
+    pub fn generic_parameter_count(&self) -> u64 {
+        self.meta.count("generic_parameters").unwrap_or(0)
+    }
+
+    /// Name of generic parameter `i` (`generic_parameters`, 14 B; token at +0).
+    pub fn generic_parameter_name(&self, i: u32) -> Result<Option<String>> {
+        if self.meta.section("generic_parameters").is_none() {
+            return Ok(None);
+        }
+        Ok(self.string_from_token(self.rec_u32("generic_parameters", i as u64, 0)?))
+    }
+
+    /// Generic parameter names of method `m`, in declaration order.
+    ///
+    /// An empty vector means the method is not generic. A name that cannot be
+    /// decoded stays `<unresolved>` instead of being dropped or faked.
+    pub fn method_generic_parameters(&self, m: u32) -> Result<Vec<String>> {
+        let Some(index) = self.method_flags(m)?.generic_container else {
+            return Ok(Vec::new());
+        };
+        let Some(container) = self.generic_container(u32::from(index))? else {
+            return Ok(vec!["<unresolved>".to_string()]);
+        };
+        let mut names = Vec::with_capacity(container.argc as usize);
+        for j in 0..container.argc {
+            let param = container.parameter_start.wrapping_add(j);
+            if param >= self.generic_parameter_count() as u32 {
+                names.push("<unresolved>".to_string());
+                continue;
+            }
+            names.push(
+                self.generic_parameter_name(param)?
+                    .unwrap_or_else(|| "<unresolved>".to_string()),
+            );
+        }
+        Ok(names)
+    }
+
+    /// Whole-table check: `Σ argc == generic_parameters.count`, every generic
+    /// method's container index and parameter range are in bounds, and every
+    /// parameter name decodes.
+    pub fn generic_container_check(&self) -> Result<GenericContainerCheck> {
+        let mut check = GenericContainerCheck {
+            containers: self.generic_container_count(),
+            generic_parameters: self.generic_parameter_count(),
+            ..GenericContainerCheck::default()
+        };
+        for i in 0..check.containers as u32 {
+            let Some(container) = self.generic_container(i)? else {
+                check.index_out_of_range += 1;
+                continue;
+            };
+            check.arguments += u64::from(container.argc);
+            if u64::from(container.parameter_start) + u64::from(container.argc)
+                > check.generic_parameters
+            {
+                check.range_out_of_range += 1;
+            }
+        }
+        for m in 0..self.method_count() as u32 {
+            let flags = self.method_flags(m)?;
+            check.methods += 1;
+            if let Some(index) = flags.generic_container {
+                check.methods_with_container += 1;
+                match self.generic_container(u32::from(index))? {
+                    None => check.index_out_of_range += 1,
+                    Some(container) => {
+                        for j in 0..container.argc {
+                            let param = container.parameter_start.wrapping_add(j);
+                            if param >= check.generic_parameters as u32 {
+                                check.range_out_of_range += 1;
+                            } else if self.generic_parameter_name(param)?.is_some() {
+                                check.parameter_names += 1;
+                            } else {
+                                check.unresolved_names += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(check)
     }
 
     /// Whole-table visibility histogram, used for the dump header line.
