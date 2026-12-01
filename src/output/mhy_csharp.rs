@@ -11,7 +11,8 @@
 //! | method entry VA | known (relocation-backed `methodPointers[]`) |
 //! | inheritance | **known for 83,463 of 86,629 typeDefs** (96.3%) — parent lane `+0x28` → `Il2CppType[]` → typeDef (design doc §0.13). 1,542 generic-instantiation parents stay `<genericinst>`, 1,624 types have no parent |
 //! | method return type, parameter count/start, parameter types+names | **known** — lanes `+0x04` / `+0x08` / `+0x18` plus `parameter_defs` (design doc §0.15). Counts sum to exactly 530,105 = `parameter_defs.count` |
-//! | property accessors | **unknown** — attrs are constant across the table |
+//! | property accessors | **known** — `setter u16 @+0x06`, `getter u16 @+0x08`, both class-local method slots (`method_start + slot`); `attrs` decodes to `0` for all 113,585 records (design doc §0.16) |
+//! | property type | **known via the accessor** — getter return type, else setter's first parameter; metadata stores no property type |
 //! | visibility / attributes / generic arguments | **unknown** |
 //!
 //! Emitting the file is opt-in (`--mhy-dump-cs`). The capability report raises
@@ -136,6 +137,13 @@ fn write_header<W: Write>(
         "//           sum==parameter_defs:{} sentinel_mismatch:{} out_of_range:{}",
         check.parameters == check.parameter_defs, check.sentinel_mismatches, check.out_of_range
     )?;
+    let props = input.decoder.property_accessor_check()?;
+    writeln!(
+        out,
+        "// props   : {} properties / {} getters / {} setters / {} both, slot_out_of_range:{}",
+        props.properties, props.with_getter, props.with_setter, props.with_both,
+        props.slot_out_of_range
+    )?;
     writeln!(out, "//")?;
     writeln!(
         out,
@@ -159,7 +167,15 @@ fn write_header<W: Write>(
     )?;
     writeln!(
         out,
-        "// UNKNOWN   : property accessors, attributes,"
+        "//             property accessors (setter slot +0x06 / getter slot +0x08, class-local"
+    )?;
+    writeln!(
+        out,
+        "//             method indexes) and the property type taken from that accessor."
+    )?;
+    writeln!(
+        out,
+        "// UNKNOWN   : attributes,"
     )?;
     writeln!(
         out,
@@ -297,7 +313,82 @@ fn write_type<W: Write>(
         )?;
     }
 
+    if let Some(start) = def.property_start {
+        for local in 0..def.property_count {
+            write_property(out, input, def, start + local)?;
+        }
+    }
+
     writeln!(out, "}}")?;
+    Ok(())
+}
+
+/// One property line.
+///
+/// The accessor slots are **class-local** method indexes, so the global method
+/// id is `typeDef.method_start + slot` — the same mapping the hand check
+/// confirmed (`…/name` → `get_name` / `set_name`). The property type is taken
+/// from the getter's return type, or from the setter's first parameter when the
+/// property is write-only; metadata itself stores no property type.
+fn write_property<W: Write>(
+    out: &mut W,
+    input: &DumpCsInput<'_>,
+    def: &MhyTypeDef,
+    g: u32,
+) -> Result<()> {
+    let prop = input.decoder.property_def(g)?;
+    let name = input.decoder.string_from_token(prop.name_index).unwrap_or_default();
+    let name = if name.is_empty() {
+        format!("<noname_{g}>")
+    } else {
+        name
+    };
+    let mut in_range = true;
+    let getter_method = prop.getter.map(|slot| {
+        in_range &= u32::from(slot) < def.method_count;
+        def.method_start + u32::from(slot)
+    });
+    let setter_method = prop.setter.map(|slot| {
+        in_range &= u32::from(slot) < def.method_count;
+        def.method_start + u32::from(slot)
+    });
+    let mut type_label_text = UNRESOLVED.to_string();
+    if in_range {
+        if let Some(gm) = getter_method {
+            if let Some(index) = input.decoder.method_signature(gm)?.return_type_index {
+                type_label_text = type_label(input, index).0;
+            }
+        } else if let Some(sm) = setter_method {
+            if let Some(param) = input.decoder.method_parameter(sm, 0)? {
+                type_label_text = type_label(input, param.type_index).0;
+            }
+        }
+    }
+    let mut accessors = String::new();
+    if prop.getter.is_some() {
+        accessors.push_str("get; ");
+    }
+    if prop.setter.is_some() {
+        accessors.push_str("set; ");
+    }
+    let accessors = accessors.trim_end();
+    let accessors = if accessors.is_empty() {
+        "-".to_string()
+    } else {
+        accessors.to_string()
+    };
+    let slot_note = match (prop.getter, prop.setter) {
+        (Some(g), Some(s)) => format!("getter_slot={g} setter_slot={s}"),
+        (Some(g), None) => format!("getter_slot={g} setter_slot=none"),
+        (None, Some(s)) => format!("getter_slot=none setter_slot={s}"),
+        (None, None) => "getter_slot=none setter_slot=none".to_string(),
+    };
+    let range_note = if in_range { "" } else { ", slot_out_of_range" };
+    writeln!(
+        out,
+        "    public {type_label_text} {name} {{ {accessors} }} // property_id={g}, attrs={}, {slot_note}{range_note}",
+        prop.attrs
+    )?;
     Ok(())
 }
 
@@ -515,8 +606,31 @@ mod tests {
             "signature header"
         );
         assert!(text.contains("sum==parameter_defs:true sentinel_mismatch:0 out_of_range:0"));
+        // Properties: accessor slots are class-local method indexes, and the
+        // type comes from the accessor — Vector3's Unity contract is the anchor.
         assert!(
-            text.contains("// UNKNOWN   : property accessors, attributes,"),
+            text.contains(
+                "// props   : 113585 properties / 110207 getters / 19516 setters / 16138 both, \
+                 slot_out_of_range:0"
+            ),
+            "property header"
+        );
+        assert!(text.contains(
+            "    public UnityEngine.Vector3 normalized { get; } // property_id=3030, \
+             attrs=0, getter_slot=33 setter_slot=none"
+        ));
+        assert!(text.contains("    public float magnitude { get; } // property_id=3031"));
+        assert!(text.contains(
+            "    public string name { get; set; } // property_id=3215, \
+             attrs=0, getter_slot=25 setter_slot=26"
+        ));
+        assert_eq!(
+            text.matches("property_id=").count(),
+            113_585,
+            "every property must emit exactly one line"
+        );
+        assert!(
+            text.contains("// UNKNOWN   : attributes,"),
             "unknown header"
         );
         // No method may fall back to a placeholder return type: the lane covers

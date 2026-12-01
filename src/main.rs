@@ -1078,10 +1078,11 @@ fn run_mhy_methods(
             style(path.display().to_string()).white().bold()
         ));
         print_warn(
-            "dump.cs is a skeleton: parent type, method return type, parameter count/start, \
-             parameter types and names are decoded, but property accessors, attributes and \
-             visibility are still marked unresolved, and field offsets are per-type metadata \
-             layout, not live-object offsets. It is not intended to compile.",
+            "dump.cs is a skeleton: parent type, method signature, parameter names, \
+             property accessors and the property type are decoded, but attributes, \
+             visibility, image/assembly and generic arguments are still marked unresolved, \
+             and field offsets are per-type metadata layout, not live-object offsets. \
+             It is not intended to compile.",
         );
     }
     Ok(())

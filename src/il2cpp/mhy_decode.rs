@@ -74,8 +74,14 @@ const PR_POS_MUL: u32 = 1_622_094_116;
 const PR_POS_ADD: u32 = 4_351_616;
 const PR_NAME_XOR: u32 = 0x66A7_1EBE;
 const PR_ATTR_XOR: u16 = 0x6B10;
-const PR_GETTER_ADD: u16 = 32_437;
-const PR_SETTER_XOR: u16 = 0xB3FC;
+/// 16-bit lane mask: `(pos & 0xFFFF) ^ this`, applied to attrs / accessors.
+const PR_LOW_XOR: u16 = 0xD659;
+/// Setter lane `u16[+0x06]` is additive before the mask.
+const PR_SETTER_ADD: u16 = 32_437;
+/// Getter lane `u16[+0x08]` is XOR-only.
+const PR_GETTER_XOR: u16 = 0xB3FC;
+/// Decoded `0xFFFF` in either accessor lane means "no accessor".
+const PR_ACCESSOR_NONE: u16 = 0xFFFF;
 
 /// One decoded typeDef record. Fields that cannot be recovered are `None`
 /// rather than fabricated values.
@@ -163,6 +169,23 @@ impl ParameterLaneCheck {
         self.parameters == self.parameter_defs
             && self.sentinel_mismatches == 0
             && self.out_of_range == 0
+    }
+}
+
+/// Whole-table consistency of the property accessor lanes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PropertyAccessorCheck {
+    pub properties: u64,
+    pub with_getter: usize,
+    pub with_setter: usize,
+    pub with_both: usize,
+    /// Slots that fall outside the declaring typeDef's own method range.
+    pub slot_out_of_range: usize,
+}
+
+impl PropertyAccessorCheck {
+    pub fn consistent(&self) -> bool {
+        self.slot_out_of_range == 0 && self.with_getter + self.with_setter > 0
     }
 }
 
@@ -610,20 +633,59 @@ impl<'a> MhyDecoder<'a> {
     }
 
     // ------------------------------------------------------------ propertyDef
+    /// Record layout, verified against `sub_46B2E60` (the `class+128` property
+    /// cache builder): `name u32 @0`, `attrs u16 @4`, **`setter u16 @6`**,
+    /// **`getter u16 @8`** — the accessor order is the reverse of the usual
+    /// `Il2CppPropertyDefinition` and was crossed-checked by name semantics
+    /// (`res/property/name` → `set_name` / `get_name`, 7,904 hits / 0 misses on
+    /// the readable namespaces).
     pub fn property_def(&self, g: u32) -> Result<MhyPropertyDef> {
-        let pos = PR_POS_MUL.wrapping_mul(g).wrapping_add(PR_POS_ADD);
-        let low = (pos & 0xFFFF) as u16;
+        let pos = self.property_pos(g);
+        let low = (pos & 0xFFFF) as u16 ^ PR_LOW_XOR;
         let name_index = self.rec_u32("property_defs", g as u64, 0)? ^ pos ^ PR_NAME_XOR;
         let attrs = self.rec_u16("property_defs", g as u64, 4)? ^ low ^ PR_ATTR_XOR;
-        let getter_raw = self.rec_u16("property_defs", g as u64, 6)?;
-        let setter_raw = self.rec_u16("property_defs", g as u64, 8)?;
+        let setter = (self.rec_u16("property_defs", g as u64, 6)?)
+            .wrapping_add(PR_SETTER_ADD)
+            ^ low;
+        let getter = (self.rec_u16("property_defs", g as u64, 8)?) ^ low ^ PR_GETTER_XOR;
         Ok(MhyPropertyDef {
             name_index,
             attrs,
-            getter: (getter_raw != 0xFFFF)
-                .then_some(getter_raw.wrapping_add(PR_GETTER_ADD) ^ low),
-            setter: (setter_raw != 0xFFFF).then_some(setter_raw ^ low ^ PR_SETTER_XOR),
+            setter: (setter != PR_ACCESSOR_NONE).then_some(setter),
+            getter: (getter != PR_ACCESSOR_NONE).then_some(getter),
         })
+    }
+
+    fn property_pos(&self, g: u32) -> u32 {
+        PR_POS_MUL.wrapping_mul(g).wrapping_add(PR_POS_ADD)
+    }
+
+    /// Whole-table check of the accessor lanes: every slot must land inside the
+    /// declaring typeDef's own method range.
+    pub fn property_accessor_check(&self) -> Result<PropertyAccessorCheck> {
+        let owners = self.property_owner_map()?;
+        let mut check = PropertyAccessorCheck {
+            properties: self.property_count(),
+            ..PropertyAccessorCheck::default()
+        };
+        for g in 0..self.property_count() as u32 {
+            let def = self.property_def(g)?;
+            check.with_getter += usize::from(def.getter.is_some());
+            check.with_setter += usize::from(def.setter.is_some());
+            check.with_both += usize::from(def.getter.is_some() && def.setter.is_some());
+            let owner = owners.get(g as usize).copied().unwrap_or(u32::MAX);
+            if owner == u32::MAX {
+                continue;
+            }
+            let td = self.type_def(owner)?;
+            let limit = td.method_count;
+            for slot in [def.getter, def.setter].into_iter().flatten() {
+                if u32::from(slot) >= limit {
+                    check.slot_out_of_range += 1;
+                }
+            }
+        }
+        Ok(check)
     }
 
     // ------------------------------------------------------------- field layout
@@ -684,7 +746,8 @@ mod tests {
             "method_defs": {"offset": 70, "stride": 26, "count": 1},
             "field_defs": {"offset": 96, "stride": 8, "count": 1},
             "field_layout_index": {"offset": 104, "stride": 4, "count": 1},
-            "field_layout_entries": {"offset": 108, "stride": 4, "count": 1}
+            "field_layout_entries": {"offset": 108, "stride": 4, "count": 1},
+            "property_defs": {"offset": 132, "stride": 10, "count": 1}
         },
         "pools": {
             "string_pool": {"offset": 112, "size": 8},
@@ -695,9 +758,9 @@ mod tests {
     fn fixture_data(mut type_def: [u8; 70]) -> Vec<u8> {
         // payload base 16; rel layout: typeDef 0..70, methodDef 70..96,
         // fieldDef 96..104, layout index 104..108, layout entries 108..112,
-        // string pool 112..120, layout groups 120..132.
+        // string pool 112..120, layout groups 120..132, propertyDef 132..142.
         const BASE: usize = 16;
-        const TOTAL: usize = BASE + 132;
+        const TOTAL: usize = BASE + 142;
         let mut data = vec![0u8; TOTAL];
         data[..4].copy_from_slice(b"MHY\0");
 
@@ -789,6 +852,26 @@ mod tests {
             (0u8).wrapping_add(MD_PARAM_COUNT_ADD as u8)
                 .wrapping_sub((pos & 0xFF) as u8)
         );
+    }
+
+    /// Property accessors: `+0x06` is the setter (additive), `+0x08` the getter
+    /// (xor), both masked with `(pos & 0xFFFF) ^ 0xD659`.
+    #[test]
+    fn property_accessor_lane_arithmetic() {
+        let dec = decode_fixture();
+        let pos = PR_POS_MUL.wrapping_mul(0).wrapping_add(PR_POS_ADD);
+        let low = (pos & 0xFFFF) as u16 ^ PR_LOW_XOR;
+        // All-zero record: both lanes decode to the mask-derived values, neither
+        // hits the 0xFFFF sentinel.
+        let expected_setter = PR_SETTER_ADD ^ low;
+        let expected_getter = low ^ PR_GETTER_XOR;
+        let def = dec.property_def(0).unwrap();
+        assert_eq!(def.setter, Some(expected_setter));
+        assert_eq!(def.getter, Some(expected_getter));
+        assert_ne!(expected_setter, PR_ACCESSOR_NONE);
+        assert_ne!(expected_getter, PR_ACCESSOR_NONE);
+        // attrs lands on PR_ATTR_XOR ^ low; on the real table this is always 0.
+        assert_eq!(def.attrs, low ^ PR_ATTR_XOR);
     }
 
     /// Real-sample checks against the documented acceptance samples.

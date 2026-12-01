@@ -255,7 +255,10 @@ impl MhyMetadata {
                 "interface_slots": named,
                 "interface_type_names": typed,
                 "interface_slot_owners": false,
-                "property_accessors": false,
+                // Accessor slots are pure metadata arithmetic; the property
+                // *type* additionally needs the `Il2CppType[]` table.
+                "property_accessors": true,
+                "property_types": typed,
                 "parameter_names": named,
                 "method_return_types": typed,
                 "method_signatures": typed,
@@ -397,6 +400,9 @@ mod tests {
         // Signatures resolve their labels through the same array.
         assert_eq!(report["capabilities"]["method_signatures"], false);
         assert_eq!(report["capabilities"]["method_return_types"], false);
+        // Accessor slots decode without the runtime table; the property type does not.
+        assert_eq!(report["capabilities"]["property_accessors"], true);
+        assert_eq!(report["capabilities"]["property_types"], false);
         assert_eq!(report["il2cpp_type_table"]["status"], "not_loaded");
         assert_eq!(report["payload_base"], 16);
         assert_eq!(report["type_defs"], 2);

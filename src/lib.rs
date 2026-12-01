@@ -1,3 +1,6 @@
+// `serde_json::json!` is macro-heavy and the capability map keeps growing.
+#![recursion_limit = "512"]
+
 pub mod config;
 pub mod disassembler;
 pub mod error;
