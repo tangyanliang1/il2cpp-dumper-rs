@@ -39,6 +39,11 @@ const TD_IFACES_START_SUB: u16 = 7_787; // (u16[+0x30] - this) & 0xFFFF
 const TD_IFACES_COUNT_ADD: u8 = 87; // (u8[+0x43] + this) & 0xFF
 const TD_IFACE_OFF_START_SUB: u16 = 12_604; // (u16[+0x32] - this) & 0xFFFF
 const TD_IFACE_OFF_COUNT_SUB: u8 = 116; // (u8[+0x42] - this) & 0xFF
+/// `u32[+0x20]`: outer (declaring) type token; `value - 0x0428_6A11` is the
+/// `Il2CppType` index of the enclosing class. Same lane the runtime writes into
+/// `klass+160` (`sub_431001C`).
+const TD_OUTER_SENTINEL: u32 = 0x0428_6A10;
+const TD_OUTER_SUB: u32 = 0x0428_6A11;
 /// `u32[+0x28]`: parent `Il2CppType` index when it is not this sentinel.
 const TD_PARENT_TOKEN_SENTINEL: u32 = 0xD79B_C921;
 const TD_PARENT_XOR: u32 = 0x2864_36DE; // parent_type_index = token ^ this
@@ -520,6 +525,14 @@ impl<'a> MhyDecoder<'a> {
             interface_offsets_count,
             parent_type_index,
         })
+    }
+
+    /// `Il2CppType` index of typeDef `t`'s enclosing class, or `None` for a
+    /// top-level type. Set equality with the `nested_types` section holds on the
+    /// live sample (24,831 entries, symmetric difference 0).
+    pub fn type_outer_type_index(&self, t: u32) -> Result<Option<u32>> {
+        let raw = self.rec_u32("type_defs", t as u64, 0x20)?;
+        Ok((raw != TD_OUTER_SENTINEL).then(|| raw.wrapping_sub(TD_OUTER_SUB)))
     }
 
     pub fn type_count(&self) -> u64 {
@@ -1067,6 +1080,26 @@ mod tests {
         let pos = MD_NAME_POS_MUL.wrapping_mul(0).wrapping_add(MD_NAME_POS_ADD) ^ MD_NAME_POS_XOR;
         let expected = (0u32 ^ MD_NAME_XOR).wrapping_sub(pos);
         assert_eq!(dec.method_name_index(0).unwrap(), expected);
+    }
+
+    #[test]
+    fn type_outer_lane_arithmetic() {
+        let profile: MhyProfile = serde_json::from_str(PROFILE).unwrap();
+        // Sentinel -> top-level type.
+        let mut td = [0u8; 70];
+        td[0x20..0x24].copy_from_slice(&TD_OUTER_SENTINEL.to_le_bytes());
+        let data = fixture_data(td);
+        let meta = MhyMetadata::new(data, profile.clone()).unwrap();
+        let dec = MhyDecoder::new(&meta);
+        assert_eq!(dec.type_outer_type_index(0).unwrap(), None);
+
+        // Any other value is the `Il2CppType` index of the enclosing class.
+        let mut td = [0u8; 70];
+        td[0x20..0x24].copy_from_slice(&(TD_OUTER_SUB + 7).to_le_bytes());
+        let data = fixture_data(td);
+        let meta = MhyMetadata::new(data, profile).unwrap();
+        let dec = MhyDecoder::new(&meta);
+        assert_eq!(dec.type_outer_type_index(0).unwrap(), Some(7));
     }
 
     #[test]

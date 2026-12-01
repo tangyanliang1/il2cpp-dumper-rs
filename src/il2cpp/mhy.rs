@@ -264,6 +264,9 @@ impl MhyMetadata {
                 "parameter_names": named,
                 "method_return_types": typed,
                 "method_signatures": typed,
+                // Nested ownership comes from the typeDef +0x20 lane (settled
+                // against the `nested_types` section, design §0.18/§0.20).
+                "nested_types": true,
                 // `MethodAttributes` / `MethodImplAttributes` / vtable slot are
                 // plain `methodDef` lanes, no runtime table needed (design §0.19).
                 "method_visibility": true,

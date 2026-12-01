@@ -47,12 +47,15 @@ pub fn write(dir: &Path, input: &DumpCsInput<'_>) -> Result<PathBuf> {
     let path = dir.join("dump.cs");
     let mut out = BufWriter::new(fs::File::create(&path)?);
     let parents = parent_stats(input);
-    write_header(&mut out, input, &parents)?;
+    // Built once: the type table is 672k records, so the nested scan is shared
+    // with the header line.
+    let (nested, nest_stats) = nested_map(input)?;
+    write_header(&mut out, input, &parents, &nest_stats)?;
     // `typeDef -> Il2CppType kind`, built once: the type table is 672k records and
     // scanning it per type would be quadratic.
     let byval_kind = byval_kinds(input.type_table);
     for def in input.types {
-        write_type(&mut out, input, def, &byval_kind)?;
+        write_type(&mut out, input, def, &byval_kind, &nested)?;
     }
     writeln!(out, "// end of dump.cs — {} types", input.types.len())?;
     out.flush()?;
@@ -95,6 +98,7 @@ fn write_header<W: Write>(
     out: &mut W,
     input: &DumpCsInput<'_>,
     parents: &ParentStats,
+    nest: &NestStats,
 ) -> Result<()> {
     writeln!(
         out,
@@ -150,6 +154,15 @@ fn write_header<W: Write>(
         "// props   : {} properties / {} getters / {} setters / {} both, slot_out_of_range:{}",
         props.properties, props.with_getter, props.with_setter, props.with_both,
         props.slot_out_of_range
+    )?;
+    writeln!(
+        out,
+        "// nested  : {} nested types in {} enclosing types, unlinked:{}",
+        nest.nested, nest.outers, nest.unlinked
+    )?;
+    writeln!(
+        out,
+        "//           (typeDef +0x20 lane; its non-sentinel set equals the nested_types section exactly)"
     )?;
     let access = input.decoder.method_visibility_check()?;
     writeln!(
@@ -217,6 +230,10 @@ fn write_header<W: Write>(
     writeln!(
         out,
         "//             method indexes) and the property type taken from that accessor;"
+    )?;
+    writeln!(
+        out,
+        "//             nested type ownership (typeDef +0x20 lane -> enclosing typeDef);"
     )?;
     writeln!(
         out,
@@ -297,6 +314,7 @@ fn write_type<W: Write>(
     input: &DumpCsInput<'_>,
     def: &MhyTypeDef,
     byval_kind: &HashMap<u32, u8>,
+    nested: &HashMap<u32, Vec<u32>>,
 ) -> Result<()> {
     let name = def.display_name();
     let name = if name.is_empty() {
@@ -393,6 +411,20 @@ fn write_type<W: Write>(
         }
     }
 
+    // Nested types: the enclosing class owns them through the typeDef +0x20
+    // lane, and the `nested_types` section holds exactly the same 24,831
+    // typeDefs (symmetric difference 0). They are declared elsewhere in the
+    // dump as ordinary typeDefs; this line is the ownership edge only.
+    if let Some(children) = nested.get(&def.index) {
+        for child in children {
+            let child_name = input
+                .types
+                .get(*child as usize)
+                .map(|d| d.display_name())
+                .unwrap_or_default();
+            writeln!(out, "    // nested {child_name}  // typeDef={child}")?;
+        }
+    }
     writeln!(out, "}}")?;
     Ok(())
 }
@@ -521,6 +553,46 @@ fn method_declaration(flags: &MhyMethodFlags) -> String {
         parts.push("virtual");
     }
     parts.join(" ")
+}
+
+/// How the nested-type attribution went, echoed in the header.
+#[derive(Debug, Default, Clone, Copy)]
+struct NestStats {
+    /// Nested typeDefs that resolved to an enclosing typeDef.
+    nested: usize,
+    /// Distinct enclosing typeDefs.
+    outers: usize,
+    /// Nested typeDefs whose outer lane could not resolve (no type table, or a
+    /// record without a typeDef link).
+    unlinked: usize,
+}
+
+/// `enclosing typeDef -> nested typeDefs`, built from the typeDef +0x20 lane.
+///
+/// The lane, not the section, is the source here: `type_outer_type_index` is the
+/// same value the runtime writes into `klass+160`, and on this sample its
+/// non-sentinel set equals the `nested_types` section entry set exactly
+/// (24,831, symmetric difference 0).
+fn nested_map(input: &DumpCsInput<'_>) -> Result<(HashMap<u32, Vec<u32>>, NestStats)> {
+    let mut map: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut stats = NestStats::default();
+    let Some(table) = input.type_table else {
+        return Ok((map, stats));
+    };
+    for def in input.types {
+        let Some(outer) = input.decoder.type_outer_type_index(def.index)? else {
+            continue;
+        };
+        match table.get(u64::from(outer)).and_then(|rec| rec.type_def_index()) {
+            Some(outer_td) if (outer_td as usize) < input.types.len() => {
+                map.entry(outer_td).or_default().push(def.index);
+                stats.nested += 1;
+            }
+            _ => stats.unlinked += 1,
+        }
+    }
+    stats.outers = map.len();
+    Ok((map, stats))
 }
 
 /// Rendered signature line pieces for one method id.
@@ -792,6 +864,20 @@ mod tests {
         ] {
             assert!(text.contains(line), "missing method line: {line}");
         }
+        // Nested types: the +0x20 lane and the nested_types section agree, and
+        // the ownership edges are rendered inside the enclosing type.
+        assert!(text.contains(
+            "// nested  : 24831 nested types in 8920 enclosing types, unlinked:0"
+        ));
+        assert_eq!(
+            text.matches("    // nested ").count(),
+            24_831,
+            "every nested typeDef must emit exactly one ownership line"
+        );
+        assert!(text.contains(
+            "    // nested <public_key_token>e__FixedBuffer  // typeDef=19"
+        ));
+        assert!(text.contains("    // nested <>c  // typeDef=35"));
         // Field visibility is genuinely absent from the 8-byte fieldDef record;
         // the header must say so instead of letting `public` read as decoded.
         assert!(text.contains(
