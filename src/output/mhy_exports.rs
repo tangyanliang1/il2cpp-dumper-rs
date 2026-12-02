@@ -38,6 +38,24 @@ fn esc(s: &str) -> String {
 /// `{Address, Name, Signature, TypeSignature}`. Signatures are left empty on
 /// purpose — a wrong signature makes the importer apply a wrong type, and the
 /// parameter types here are labels, not a calling convention.
+/// IDA keeps `[A-Za-z0-9_.$@?%&()[]:]` in a name and substitutes `_` for
+/// everything else. Measured on this IDB by setting `T<char>X` on a scratch
+/// address and reading it back: `< > , | - { } space / ; = + * ! # ~ \ ` " ' ^`
+/// become `_`, while `( ) [ ] : @ ? % &` survive. Emitting the legal spelling
+/// up front saves every downstream consumer from rediscovering that rule.
+fn ida_legal(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '.' | '$' | '@' | '?' | '%' | '&' | '(' | ')' | '[' | ']' | ':') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 pub fn write_script_json(dir: &Path, input: &DumpCsInput<'_>) -> Result<PathBuf> {
     let path = dir.join("script.json");
     let mut out = BufWriter::new(fs::File::create(&path)?);
@@ -66,12 +84,22 @@ pub fn write_script_json(dir: &Path, input: &DumpCsInput<'_>) -> Result<PathBuf>
             if !first {
                 writeln!(out, ",")?;
             }
-            write!(
-                out,
-                "    {{\"Address\":{va},\"Name\":\"{}$${}\",\"Signature\":\"\",\"TypeSignature\":\"\"}}",
-                esc(&type_name),
-                esc(&method_name)
-            )?;
+            let full = format!("{type_name}$${method_name}");
+            let ida = ida_legal(&full);
+            if ida == full {
+                write!(
+                    out,
+                    "    {{\"Address\":{va},\"Name\":\"{}\",\"Signature\":\"\",\"TypeSignature\":\"\"}}",
+                    esc(&full)
+                )?;
+            } else {
+                write!(
+                    out,
+                    "    {{\"Address\":{va},\"Name\":\"{}\",\"IdaName\":\"{}\",\"Signature\":\"\",\"TypeSignature\":\"\"}}",
+                    esc(&full),
+                    esc(&ida)
+                )?;
+            }
             first = false;
             total += 1;
         }
