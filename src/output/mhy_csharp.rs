@@ -586,18 +586,7 @@ fn write_property<W: Write>(
         in_range &= u32::from(slot) < def.method_count;
         def.method_start + u32::from(slot)
     });
-    let mut type_label_text = UNRESOLVED.to_string();
-    if in_range {
-        if let Some(gm) = getter_method {
-            if let Some(index) = input.decoder.method_signature(gm)?.return_type_index {
-                type_label_text = type_label(input, index).0;
-            }
-        } else if let Some(sm) = setter_method {
-            if let Some(param) = input.decoder.method_parameter(sm, 0)? {
-                type_label_text = type_label(input, param.type_index).0;
-            }
-        }
-    }
+    let type_label_text = derive_property_type(input, def, g)?;
     let mut accessors = String::new();
     if prop.getter.is_some() {
         accessors.push_str("get; ");
@@ -780,6 +769,93 @@ pub fn member_type_label(
         binary_sha256: "",
     };
     type_label(&input, type_index)
+}
+
+/// Property type for a global property id: getter return type, else the
+/// setter's first parameter. Mirrors `write_property`: when either accessor
+/// slot falls outside the owner's method range, nothing is derived.
+fn derive_property_type(input: &DumpCsInput<'_>, def: &MhyTypeDef, g: u32) -> Result<String> {
+    let prop = input.decoder.property_def(g)?;
+    let mut in_range = true;
+    let getter = prop.getter.map(|slot| {
+        in_range &= u32::from(slot) < def.method_count;
+        def.method_start + u32::from(slot)
+    });
+    let setter = prop.setter.map(|slot| {
+        in_range &= u32::from(slot) < def.method_count;
+        def.method_start + u32::from(slot)
+    });
+    if !in_range {
+        return Ok(UNRESOLVED.to_string());
+    }
+    if let Some(gm) = getter {
+        if let Some(index) = input.decoder.method_signature(gm)?.return_type_index {
+            return Ok(type_label(input, index).0);
+        }
+    } else if let Some(sm) = setter {
+        if let Some(param) = input.decoder.method_parameter(sm, 0)? {
+            return Ok(type_label(input, param.type_index).0);
+        }
+    }
+    Ok(UNRESOLVED.to_string())
+}
+
+/// `(return_type, parameters)` of one method id, for the compact TSV indexes.
+pub fn method_signature_labels(
+    types: &[MhyTypeDef],
+    decoder: &MhyDecoder<'_>,
+    type_table: Option<&TypeTable>,
+    generics: Option<&MhyGenericTables>,
+    binary: Option<&[u8]>,
+    relocs: Option<&RelocationMap>,
+    g: u32,
+) -> (String, String) {
+    let input = DumpCsInput {
+        types,
+        decoder,
+        type_table,
+        generics,
+        binary,
+        relocs,
+        method_pointers: None,
+        elfs: None,
+        profile_name: "",
+        binary_sha256: "",
+    };
+    match method_signature(&input, g) {
+        Ok(sig) => (sig.return_type, sig.parameters),
+        Err(_) => (UNRESOLVED.to_string(), String::new()),
+    }
+}
+
+/// Property type of `(owner typeDef, global property id)`.
+#[allow(clippy::too_many_arguments)]
+pub fn property_type_label(
+    types: &[MhyTypeDef],
+    decoder: &MhyDecoder<'_>,
+    type_table: Option<&TypeTable>,
+    generics: Option<&MhyGenericTables>,
+    binary: Option<&[u8]>,
+    relocs: Option<&RelocationMap>,
+    owner: u32,
+    g: u32,
+) -> String {
+    let Some(def) = types.get(owner as usize) else {
+        return UNRESOLVED.to_string();
+    };
+    let input = DumpCsInput {
+        types,
+        decoder,
+        type_table,
+        generics,
+        binary,
+        relocs,
+        method_pointers: None,
+        elfs: None,
+        profile_name: "",
+        binary_sha256: "",
+    };
+    derive_property_type(&input, def, g).unwrap_or_else(|_| UNRESOLVED.to_string())
 }
 
 /// Access modifier + `static`/`virtual`/`abstract` for a `MethodAttributes`

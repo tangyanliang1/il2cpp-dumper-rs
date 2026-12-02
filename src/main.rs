@@ -788,7 +788,10 @@ fn run_mhy_methods(
     let mut method_name_failures = 0u64;
     {
         let mut out = BufWriter::new(fs::File::create(&method_path)?);
-        writeln!(out, "method_id\ttype_def\ttype_name\tmethod_name")?;
+        writeln!(
+            out,
+            "method_id\ttype_def\ttype_name\tmethod_name\treturn_type\tparameters"
+        )?;
         for m in 0..method_count as u32 {
             let owner = owners[m as usize];
             let type_name = if owner == u32::MAX {
@@ -799,10 +802,23 @@ fn run_mhy_methods(
                     .map(|def| def.display_name())
                     .unwrap_or_default()
             };
+            let (return_type, parameters) = if type_table.is_some() {
+                il2cpp_dumper::output::mhy_csharp::method_signature_labels(
+                    &types,
+                    &decoder,
+                    type_table,
+                    generics,
+                    binary,
+                    relocs,
+                    m,
+                )
+            } else {
+                (String::new(), String::new())
+            };
             match decoder.method_name(m)? {
                 Some(name) => writeln!(
                     out,
-                    "{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}",
                     m,
                     if owner == u32::MAX {
                         "-".to_string()
@@ -810,20 +826,24 @@ fn run_mhy_methods(
                         owner.to_string()
                     },
                     tsv_field(&type_name),
-                    tsv_field(&name)
+                    tsv_field(&name),
+                    tsv_field(&return_type),
+                    tsv_field(&parameters)
                 )?,
                 None => {
                     method_name_failures += 1;
                     writeln!(
                         out,
-                        "{}\t{}\t{}\t",
+                        "{}\t{}\t{}\t\t{}\t{}",
                         m,
                         if owner == u32::MAX {
                             "-".to_string()
                         } else {
                             owner.to_string()
                         },
-                        tsv_field(&type_name)
+                        tsv_field(&type_name),
+                        tsv_field(&return_type),
+                        tsv_field(&parameters)
                     )?;
                 }
             }
@@ -938,7 +958,10 @@ fn run_mhy_methods(
     let mut prop_name_failures = 0u64;
     {
         let mut out = BufWriter::new(fs::File::create(&prop_path)?);
-        writeln!(out, "property_id\ttype_def\ttype_name\tlocal\tproperty_name\tconfidence")?;
+        writeln!(
+            out,
+            "property_id\ttype_def\ttype_name\tlocal\tproperty_name\tproperty_type\tconfidence"
+        )?;
         for g in 0..prop_count as u32 {
             let owner = prop_owners[g as usize];
             let type_name = if owner == u32::MAX {
@@ -953,6 +976,13 @@ fn run_mhy_methods(
             if name.is_none() {
                 prop_name_failures += 1;
             }
+            let property_type = if type_table.is_some() && owner != u32::MAX {
+                il2cpp_dumper::output::mhy_csharp::property_type_label(
+                    &types, &decoder, type_table, generics, binary, relocs, owner, g,
+                )
+            } else {
+                String::new()
+            };
             let local = match owner {
                 u32::MAX => "-".to_string(),
                 _ => {
@@ -962,7 +992,7 @@ fn run_mhy_methods(
             };
             writeln!(
                 out,
-                "{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 g,
                 if owner == u32::MAX {
                     "-".to_string()
@@ -972,6 +1002,7 @@ fn run_mhy_methods(
                 tsv_field(&type_name),
                 local,
                 tsv_field(name.as_deref().unwrap_or("")),
+                tsv_field(&property_type),
                 if name.is_some() { "0.9" } else { "0.0" }
             )?;
         }
@@ -983,8 +1014,8 @@ fn run_mhy_methods(
         prop_name_failures
     ));
     print_warn(
-        "property-index.tsv is the compact name/owner index; decoded getter/setter slots and \
-         accessor-derived property types are rendered in dump.cs.",
+        "property-index.tsv carries the accessor-derived property type; getter/setter slots \
+         themselves are still only rendered in dump.cs.",
     );
 
     // ---- interface-slot-index.tsv -------------------------------------------
