@@ -1165,8 +1165,9 @@ fn run_mhy_methods(
              implemented interfaces, property accessors, the property type, method visibility, \
              static/virtual/abstract flags, nested ownership and (with startup metadata) \
              image/assembly ranges, plus generic arguments through the generic-class and \
-             generic-inst tables, are decoded. Custom attributes and generic-method container \
-             slots remain unresolved, 5 `typedbyref` intrinsic slots keep an explicit marker, \
+             generic-inst tables, are decoded. Custom attributes are absent from this build \
+             (three independent checks), generic-method containers are decoded (4,339 \
+             containers / 5,703 parameters), 5 `typedbyref` intrinsic slots keep a marker, \
              and field offsets are per-type metadata layout, not live-object offsets. \
              It is not intended to compile.",
         );

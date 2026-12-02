@@ -17,7 +17,8 @@
 //! | nested ownership | known from the typeDef +0x20 lane, exactly matching the nested_types set |
 //! | image/assembly name and typeDef range | known when authenticated startup-metadata.dat is loaded; 86,627 owned + 2 explicitly unassigned |
 //! | generic arguments (incl. nested, arrays, pointers) | known when generic tables load; 1,542 generic parents all named, 5 `typedbyref` intrinsic slots stay marked |
-//! | custom attributes / generic-method container slots | **unknown** |
+//! | custom attributes | **absent** from this build — three independent checks, not undecoded |
+//! | generic-method containers | **known** — 4,339 x 16 B, sum argc 5,703 == generic_parameters |
 //!
 //! Emitting the file is opt-in (`--mhy-dump-cs`). The capability report raises
 //! `field_type_names` / `parent_chain` only when the `Il2CppType[]` array is
