@@ -790,7 +790,7 @@ fn run_mhy_methods(
         let mut out = BufWriter::new(fs::File::create(&method_path)?);
         writeln!(
             out,
-            "method_id\ttype_def\ttype_name\tmethod_name\treturn_type\tparameters"
+            "method_id\ttype_def\ttype_name\tmethod_name\treturn_type\tparameters\tentry_va"
         )?;
         for m in 0..method_count as u32 {
             let owner = owners[m as usize];
@@ -802,6 +802,14 @@ fn run_mhy_methods(
                     .map(|def| def.display_name())
                     .unwrap_or_default()
             };
+            // Same entry_va the method-map carries; `-` when the slot is zero
+            // (abstract / generic-shared / not-yet-assembled methods).
+            let entry_cell = method_pointers
+                .and_then(|mp| mp.entries.get(m as usize))
+                .copied()
+                .filter(|va| *va != 0)
+                .map(|va| format!("0x{va:X}"))
+                .unwrap_or_else(|| "-".into());
             let (return_type, parameters) = if type_table.is_some() {
                 il2cpp_dumper::output::mhy_csharp::method_signature_labels(
                     &types,
@@ -818,7 +826,7 @@ fn run_mhy_methods(
             match decoder.method_name(m)? {
                 Some(name) => writeln!(
                     out,
-                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     m,
                     if owner == u32::MAX {
                         "-".to_string()
@@ -828,13 +836,14 @@ fn run_mhy_methods(
                     tsv_field(&type_name),
                     tsv_field(&name),
                     tsv_field(&return_type),
-                    tsv_field(&parameters)
+                    tsv_field(&parameters),
+                    entry_cell
                 )?,
                 None => {
                     method_name_failures += 1;
                     writeln!(
                         out,
-                        "{}\t{}\t{}\t\t{}\t{}",
+                        "{}\t{}\t{}\t\t{}\t{}\t{}",
                         m,
                         if owner == u32::MAX {
                             "-".to_string()
@@ -843,7 +852,8 @@ fn run_mhy_methods(
                         },
                         tsv_field(&type_name),
                         tsv_field(&return_type),
-                        tsv_field(&parameters)
+                        tsv_field(&parameters),
+                        entry_cell
                     )?;
                 }
             }
