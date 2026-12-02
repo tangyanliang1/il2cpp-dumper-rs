@@ -863,7 +863,7 @@ fn run_mhy_methods(
         if type_table.is_some() {
             writeln!(
                 out,
-                "type_def\ttype_name\tglobal_field_id\tlocal\tfield_name\ttype_index\ttype_kind\tfield_type\toffset\toffset_kind\tstatic\tdefault_flag\tconfidence"
+                "type_def\ttype_name\tglobal_field_id\tlocal\tfield_name\ttype_index\ttype_label\ttype_kind\toffset\toffset_kind\tstatic\tdefault_flag\tconfidence"
             )?;
         } else {
             writeln!(
@@ -941,9 +941,9 @@ fn run_mhy_methods(
     ));
     print_warn(
         "Field offsets are per-type metadata layout (offset_kind=mhy_type_local): they are not \
-         live-object offsets after inheritance expansion. field_type resolves CLASS, VALUETYPE \
-         and OBJECT records (plus primitives and generic parameters); genericinst / ptr / szarray \
-         keep their kind but no name, because those records store no usable link in the image.",
+         live-object offsets after inheritance expansion. field_type is named for CLASS, \
+         VALUETYPE, OBJECT, GENERICINST (through the generic-class table), POINTER and SZARRAY \
+         (element type); only multi-dimensional ARRAY keeps its kind without a name (71 fields).",
     );
 
     // ---- property-index.tsv -------------------------------------------------
@@ -2766,14 +2766,35 @@ fn run() -> Result<()> {
                     .into(),
             )
         })?;
+        // A user-typed `genshin_env/...` path resolves under the repo root, but the
+        // binary is usually run from inside the submodule. Walk up and retry before
+        // failing, so the documented relative path works from either directory.
+        let profile_path: std::path::PathBuf = {
+            let p = std::path::Path::new(profile_path);
+            if p.exists() {
+                p.to_path_buf()
+            } else {
+                let mut found = None;
+                let mut dir = std::env::current_dir().ok();
+                while let Some(d) = dir {
+                    let cand = d.join(p);
+                    if cand.exists() {
+                        found = Some(cand);
+                        break;
+                    }
+                    dir = d.parent().map(|x| x.to_path_buf());
+                }
+                found.unwrap_or_else(|| p.to_path_buf())
+            }
+        };
         let level = cli.mhy_output_level.as_deref().unwrap_or("report");
         if level != "report" && level != "methods" && level != "full" {
             return Err(il2cpp_dumper::error::Error::Other(format!(
                 "--mhy-output-level {level} is not implemented: use 'report' (P0 fingerprint + \
                  section table), 'methods' (P1 type/method/field names + field layout), or 'full' \
                  (methods + P2 method-map.csv; the table is read from the binary, with \
-                 --mhy-method-pointers as an optional cross-check). dump.cs / DummyDll are not \
-                 produced at any level yet."
+                 --mhy-method-pointers as an optional cross-check). dump.cs needs --mhy-dump-cs \
+                 on top of `full`; DummyDll is not available for the MHY backend."
             )));
         }
         // `full` needs the flat methodPointers[] table. It is read from the
@@ -2782,7 +2803,7 @@ fn run() -> Result<()> {
         // builds that carry no relocation table, or a cross-check.
         if level == "full" {
             let has_static = il2cpp_dumper::il2cpp::mhy_profile::MhyProfile::load(
-                std::path::Path::new(profile_path),
+                &profile_path,
             )
             .ok()
             .and_then(|p| p.runtime)
@@ -2803,7 +2824,7 @@ fn run() -> Result<()> {
             &il2cpp_bytes,
             &il2cpp_binary_path,
             &metadata_path,
-            std::path::Path::new(profile_path),
+            &profile_path,
             level,
             cli.mhy_method_pointers.as_deref().map(std::path::Path::new),
             cli.mhy_method_pointers_bias,
