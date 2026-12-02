@@ -358,11 +358,19 @@ fn write_header<W: Write>(
     }
     writeln!(
         out,
-        "// UNKNOWN   : custom attributes (no attribute table decoded); generic_containers'"
+        "// UNKNOWN   : custom attributes — absent from this build's metadata, not merely"
     )?;
     writeln!(
         out,
-        "//             `kind`/`owner` words are not interpreted{}.",
+        "//             undecoded: no 8 B (start,count) table exists at any 4 B alignment in"
+    )?;
+    writeln!(
+        out,
+        "//             either file, and the runtime section table has no Attribute slot (plan §0.6)."
+    )?;
+    writeln!(
+        out,
+        "//             generic_containers' `kind`/`owner` words are likewise uninterpreted{}.",
         if images.images == 0 { "; image/assembly (startup file absent)" } else { "" }
     )?;
     if input.generics.is_none() {
@@ -1252,7 +1260,7 @@ mod tests {
             "every property must emit exactly one line"
         );
         assert!(
-            text.contains("// UNKNOWN   : custom attributes (no attribute table decoded); generic_containers'"),
+            text.contains("// UNKNOWN   : custom attributes — absent from this build's metadata, not merely"),
             "unknown header"
         );
         // Method attributes are real metadata: the header histogram and the
