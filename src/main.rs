@@ -1140,9 +1140,7 @@ fn run_mhy_methods(
     if dump_cs {
         let sp = spinner("Writing dump.cs skeleton...");
         let binary_sha = meta.profile.fingerprint.binary_sha256.clone().unwrap_or_default();
-        let path = il2cpp_dumper::output::mhy_csharp::write(
-            dir,
-            &il2cpp_dumper::output::mhy_csharp::DumpCsInput {
+        let dump_input = il2cpp_dumper::output::mhy_csharp::DumpCsInput {
                 types: &types,
                 decoder: &decoder,
                 type_table,
@@ -1151,11 +1149,19 @@ fn run_mhy_methods(
                 relocs,
                 elfs,
                 method_pointers,
-                profile_name: &meta.profile.name,
-                binary_sha256: &binary_sha,
-            },
-        )?;
+            profile_name: &meta.profile.name,
+            binary_sha256: &binary_sha,
+        };
+        let path = il2cpp_dumper::output::mhy_csharp::write(dir, &dump_input)?;
+        let script_path =
+            il2cpp_dumper::output::mhy_exports::write_script_json(dir, &dump_input)?;
+        let header_path = il2cpp_dumper::output::mhy_exports::write_il2cpp_h(dir, &dump_input)?;
         sp.finish_and_clear();
+        print_success(&format!(
+            "IDX exports: {} / {}",
+            style(script_path.display().to_string()).white().bold(),
+            style(header_path.display().to_string()).white().bold()
+        ));
         print_success(&format!(
             "dump.cs skeleton: {}",
             style(path.display().to_string()).white().bold()

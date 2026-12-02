@@ -150,6 +150,11 @@ fn write_header<W: Write>(
     )?;
     writeln!(out, "// profile : {}", input.profile_name)?;
     writeln!(out, "// binary  : sha256 {}", input.binary_sha256)?;
+    writeln!(
+        out,
+        "// rva     : per method `entry_va` is the RVA (== VA); `file=` is the file Offset \
+         (this .so maps them 1:1), so no separate VA/Offset block is emitted"
+    )?;
     writeln!(out, "// types   : {} (typeDef order)", input.types.len())?;
     if images.images == 0 {
         writeln!(out, "// images  : <unresolved> (startup-metadata.dat not loaded)")?;

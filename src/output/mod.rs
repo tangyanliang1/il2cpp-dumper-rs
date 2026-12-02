@@ -33,5 +33,6 @@ pub mod cpp_type_dependency_graph;
 pub mod cpp_type_model;
 
 pub mod header_manager;
+pub mod mhy_exports;
 pub mod recovery_integration;
 pub mod unity_version;
