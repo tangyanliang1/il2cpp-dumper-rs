@@ -720,19 +720,6 @@ fn run_mhy_stage(
 
 /// P1 outputs: type-index.tsv, method-index.tsv, field-index.tsv.
 /// With a P2 snapshot it also writes method-map.csv.
-/// Resolve a field's `type_index` into `(kind, display type)`.
-///
-/// Only CLASS/VALUETYPE records carry a typeDef index on this build; everything
-/// else reports its kind and no name, instead of inventing a pointer chain.
-fn resolve_field_type(
-    table: &mhy_types::TypeTable,
-    decoder: &MhyDecoder,
-    types: &[il2cpp_dumper::il2cpp::mhy_decode::MhyTypeDef],
-    type_index: u32,
-) -> (String, String) {
-    mhy_types::resolve_type_label(table, decoder, types, type_index)
-}
-
 fn run_mhy_methods(
     meta: &MhyMetadata,
     dir: &std::path::Path,
@@ -876,9 +863,18 @@ fn run_mhy_methods(
                 if name.is_none() {
                     field_name_failures += 1;
                 }
-                let (kind_label, type_label) = match type_table {
-                    Some(table) => resolve_field_type(table, &decoder, &types, field.type_index),
-                    None => (String::new(), String::new()),
+                let (kind_label, type_label) = if type_table.is_some() {
+                    il2cpp_dumper::output::mhy_csharp::member_type_label(
+                        &types,
+                        &decoder,
+                        type_table,
+                        generics,
+                        binary,
+                        relocs,
+                        field.type_index,
+                    )
+                } else {
+                    (String::new(), String::new())
                 };
                 if type_table.is_some() {
                     writeln!(
@@ -1008,8 +1004,17 @@ fn run_mhy_methods(
         for slot in 0..slot_count as u32 {
             let (type_index, vtable_slot) = decoder.interface_slot(slot)?;
             let (kind, name) = match type_table {
-                // An interface is normally a CLASS record naming a typeDef.
-                Some(table) => resolve_field_type(table, &decoder, &types, type_index),
+                // An interface is normally a CLASS record naming a typeDef; the
+                // shared renderer also covers the pointer/generic lanes.
+                Some(table) => il2cpp_dumper::output::mhy_csharp::member_type_label(
+                    &types,
+                    &decoder,
+                    Some(table),
+                    generics,
+                    binary,
+                    relocs,
+                    type_index,
+                ),
                 None => ("unresolved".to_string(), String::new()),
             };
             if name.is_empty() {

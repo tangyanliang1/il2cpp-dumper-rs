@@ -718,7 +718,7 @@ fn resolved_type(input: &DumpCsInput<'_>, type_index: u32, depth: usize) -> Opti
     let def = input.types.get(class.type_def_index as usize)?;
     let base = match def.display_name() {
         name if name.is_empty() => format!("<noname_{}>", class.type_def_index),
-        name => name,
+        name => strip_arity(&name),
     };
     let inst = generics.inst(class.inst_index)?;
     let mut arguments = Vec::with_capacity(inst.arguments.len());
@@ -748,6 +748,38 @@ fn type_label(input: &DumpCsInput<'_>, type_index: u32) -> (String, String) {
         format!("/*{kind}*/ object")
     };
     (label, kind)
+}
+
+/// Public entry point so the TSV indexes share the dump's type rendering.
+///
+/// The indexes were previously written with the flat `resolve_type_label`,
+/// which cannot follow the pointer lane used by `ptr`/`array`/`szarray` or the
+/// generic-class lane used by `genericinst`; 54,759 field rows therefore carried
+/// an empty `field_type` while `dump.cs` showed `List<string>` etc. This wrapper
+/// only needs the type-rendering inputs, so the method-pointer / segment fields
+/// of `DumpCsInput` stay `None`.
+pub fn member_type_label(
+    types: &[MhyTypeDef],
+    decoder: &MhyDecoder<'_>,
+    type_table: Option<&TypeTable>,
+    generics: Option<&MhyGenericTables>,
+    binary: Option<&[u8]>,
+    relocs: Option<&RelocationMap>,
+    type_index: u32,
+) -> (String, String) {
+    let input = DumpCsInput {
+        types,
+        decoder,
+        type_table,
+        generics,
+        binary,
+        relocs,
+        method_pointers: None,
+        elfs: None,
+        profile_name: "",
+        binary_sha256: "",
+    };
+    type_label(&input, type_index)
 }
 
 /// Access modifier + `static`/`virtual`/`abstract` for a `MethodAttributes`
@@ -884,6 +916,19 @@ fn primitive_cs(kind: &str) -> Option<&'static str> {
 /// generic arity markers are left as-is: this is a skeleton, not a compiled file.
 fn to_cs_type(name: &str) -> String {
     name.trim().to_string()
+}
+
+/// Drop the `` `N `` arity suffix from a generic definition name so a
+/// `genericinst` renders as `List<string>` instead of `List`1<string>`.
+/// TypeDef declarations keep the raw name: that is the metadata string and it
+/// is what the device-side name comparison checks.
+fn strip_arity(name: &str) -> String {
+    match name.rfind('`') {
+        Some(i) if name[i + 1..].chars().all(|c| c.is_ascii_digit()) && i + 1 < name.len() => {
+            name[..i].to_string()
+        }
+        _ => name.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -1048,7 +1093,7 @@ mod tests {
         assert!(!text.contains("/*genericinst*/ object"));
         // Arguments nest: the outer List`1 argument is itself a generic inst.
         assert!(text.contains(
-            "public System.Collections.Generic.List`1<System.Collections.Generic.KeyValuePair`2<System.DateTime, System.TimeType>> transitions;"
+            "public System.Collections.Generic.List<System.Collections.Generic.KeyValuePair<System.DateTime, System.TimeType>> transitions;"
         ));
         // `typedbyref` is a CLR intrinsic with no typeDef behind it; it is the
         // only placeholder left in the whole file, so it must not grow silently.
