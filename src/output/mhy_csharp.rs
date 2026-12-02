@@ -284,6 +284,18 @@ fn write_header<W: Write>(
     writeln!(out, "//")?;
     writeln!(
         out,
+        "// NOTE      : fields with default=true are zeroed at runtime: SetupFields runs"
+    )?;
+    writeln!(
+        out,
+        "//             `raw &= 0xFF000000` after the default-value pass, so their `+0x..`"
+    )?;
+    writeln!(
+        out,
+        "//             is the metadata layout offset, not the live FieldInfo offset."
+    )?;
+    writeln!(
+        out,
         "// KNOWN     : type/method/field names; field offset (mhy_type_local), static and"
     )?;
     writeln!(
